@@ -124,6 +124,7 @@ impl LocalDirPicker {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn open_selected(&mut self) -> Option<LocalDirAction> {
         match self.focus {
             LocalDirFocus::Recent => {

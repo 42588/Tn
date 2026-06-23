@@ -211,6 +211,7 @@ impl PetLottie {
 
     /// 渲染 `frame`,`scale` = 渲染像素 / 逻辑单位(取整裁剪取 ceil)。返回直通 alpha 的 RGBA8。
     /// 一次性分配 scratch;动画热路径请改用 [`Self::render_rgba_into`] 复用缓冲。
+    #[cfg(test)]
     pub fn render_rgba(&self, frame: f32, scale: f32) -> (Vec<u8>, u32, u32) {
         let mut scratch = Vec::new();
         self.render_rgba_into(frame, scale, &mut scratch)
