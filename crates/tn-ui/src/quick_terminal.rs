@@ -27,7 +27,7 @@ use gpui::{
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, FontWeight, KeyDownEvent,
     MouseButton, Pixels, SharedString, UTF16Selection, Window,
 };
-use tn_config::{ease_out_cubic, ease_out_back, ease_in_back, lerp_rect, Loaded, Rect};
+use tn_config::{ease_in_back, ease_out_back, ease_out_cubic, lerp_rect, Loaded, Rect};
 
 use crate::local_dir_picker::{
     read_local_dirs, windows_virtual_root, LocalDirAction, LocalDirFocus, LocalDirPicker,
@@ -51,6 +51,8 @@ const TRANSITION_MS: u64 = 190;
 /// Launcher card width in **logical** px: matches the 760px mockup card. Scaled to physical
 /// by the monitor DPI when sizing the window (see [`QuickTerminal::shown_for`]).
 const CARD_W: f32 = 760.0;
+const QUICK_LOOK_PANEL_W: f32 = 1080.0;
+const QUICK_LOOK_PANEL_RATIO: f32 = 0.88;
 const LOCAL_DIR_CARD_H: f32 = 500.0;
 const LOCAL_DIR_RECENTS_H: f32 = 158.0;
 const LOCAL_DIR_LIST_H: f32 = 176.0;
@@ -159,6 +161,16 @@ impl QuickTerminalQuickLookState {
     }
 }
 
+fn quick_terminal_target_width(work_w: f32, scale: f32, quick_look_open: bool) -> f32 {
+    let s = scale.max(1.0);
+    let base_w = if quick_look_open {
+        QUICK_LOOK_PANEL_W / QUICK_LOOK_PANEL_RATIO
+    } else {
+        CARD_W
+    };
+    (base_w * s).min(work_w * 0.94)
+}
+
 #[derive(Clone)]
 enum QuickSshRow {
     Profile {
@@ -218,6 +230,8 @@ impl QuickTerminal {
                     if let Some((new_idx, target)) = result {
                         this.quick_look_state.set_rail_index(new_idx);
                         this.open_quick_look_diff_target(target, cx);
+                        this.pending_focus = true;
+                        this.resnap(cx);
                     }
                 }
                 QuickLookEvent::Close => {
@@ -225,11 +239,13 @@ impl QuickTerminal {
                     if closed {
                         this.quick_look_state.close();
                         this.pending_focus = true;
+                        this.resnap(cx);
                     }
                 }
                 QuickLookEvent::CloseConfirmed | QuickLookEvent::QuitConfirmed => {
                     this.quick_look_state.close();
                     this.pending_focus = true;
+                    this.resnap(cx);
                 }
                 QuickLookEvent::FileSaved(_) | QuickLookEvent::RemoteChangesDirty => {
                     if let Some(term) = &this.term {
@@ -573,15 +589,23 @@ impl QuickTerminal {
         self.launch_spec(spec, cx);
     }
 
-    fn open_quick_look_diff_target(
-        &mut self,
-        target: RailFileTarget,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_quick_look_diff_target(&mut self, target: RailFileTarget, cx: &mut Context<Self>) {
         self.quick_look.update(cx, |v, cx| match target {
             RailFileTarget::Local(path) => v.open_diff(path, cx),
             RailFileTarget::Remote(file) => v.open_remote_diff(file, cx),
         });
+    }
+
+    fn open_rail_quick_look(
+        &mut self,
+        target: RailFileTarget,
+        file_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.quick_look_state.open_from_rail(file_idx);
+        self.open_quick_look_diff_target(target, cx);
+        self.pending_focus = true;
+        self.resnap(cx);
     }
 
     /// Launch `spec` as the hosted session (replacing any previous one — its process is
@@ -605,8 +629,7 @@ impl QuickTerminal {
             }
             let target = ev.0.clone();
             let file_idx = emitter.read(cx).rail_find_idx(&target).unwrap_or(0);
-            this.quick_look_state.open_from_rail(file_idx);
-            this.open_quick_look_diff_target(target, cx);
+            this.open_rail_quick_look(target, file_idx, cx);
             cx.notify();
         })
         .detach();
@@ -1038,10 +1061,10 @@ impl QuickTerminal {
     fn shown_for(&self, work: Rect, scale: f32) -> Rect {
         let qt = &self.config.config.quick_terminal;
         let s = scale.max(1.0);
-        // 幽灵窗在两态都是同一「760 顶垂窗」(SHEET 04 — 上直角下圆角)。
-        // 宽固定 Ghost 卡宽、水平居中、顶贴屏;运行态不按屏宽拉伸成横条
-        //(原型与真机差异总结 P0:运行态比例/外部背景)。
-        let w = (CARD_W * s).min(work.width * 0.94);
+        // 普通幽灵会话保持「760 顶垂窗」规格;QuickLook 打开时临时扩到
+        // 能容纳 SHEET 03 的 1080px 速览卡,否则 Diff 预览会被塞进窄窗裁掉。
+        // 两者都水平居中、顶贴屏,不按屏宽拉伸成横条。
+        let w = quick_terminal_target_width(work.width, scale, self.quick_look_state.is_open());
         let x = work.x + (work.width - w) / 2.0;
         let h = if self.term.is_none() {
             // 启动器:卡片自身高度(磁贴行数撑出)。
@@ -2650,10 +2673,10 @@ impl Render for QuickTerminal {
 
         let theme = &self.config.theme;
         let ui = &theme.ui;
-        let ql_rail_pos = self.term.as_ref().and_then(|term| {
-            self.quick_look_state
-                .rail_pos(term.read(cx).rail_len())
-        });
+        let ql_rail_pos = self
+            .term
+            .as_ref()
+            .and_then(|term| self.quick_look_state.rail_pos(term.read(cx).rail_len()));
         self.quick_look
             .update(cx, |v, cx| v.set_rail_pos(ql_rail_pos, cx));
         let mut root = div().size_full().relative().overflow_hidden();
@@ -2821,15 +2844,14 @@ impl Render for QuickTerminal {
                             if closed {
                                 this.quick_look_state.close();
                                 this.pending_focus = true;
+                                this.resnap(cx);
                             }
                             cx.notify();
                         }),
                     )
-                    .on_scroll_wheel(
-                        cx.listener(|_this, _e: &gpui::ScrollWheelEvent, _w, cx| {
-                            cx.stop_propagation();
-                        }),
-                    )
+                    .on_scroll_wheel(cx.listener(|_this, _e: &gpui::ScrollWheelEvent, _w, cx| {
+                        cx.stop_propagation();
+                    }))
                     .child(
                         div()
                             .absolute()
@@ -2879,5 +2901,40 @@ mod tests {
         state.close();
         assert_eq!(state.rail_pos(4), None);
         assert_eq!(state.nav_index(4, 1), None);
+    }
+
+    #[test]
+    fn quick_terminal_quick_look_expands_window_width_for_preview() {
+        assert_eq!(quick_terminal_target_width(1600.0, 1.0, false), CARD_W);
+        assert!(
+            (quick_terminal_target_width(1600.0, 1.0, true)
+                - (QUICK_LOOK_PANEL_W / QUICK_LOOK_PANEL_RATIO))
+                .abs()
+                < 0.01,
+            "QuickLook needs enough host width to render the same 1080px preview card used by the main workspace"
+        );
+        assert_eq!(
+            quick_terminal_target_width(900.0, 1.0, true),
+            846.0,
+            "small screens still clamp to 94% of the work area"
+        );
+
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join("quick_terminal.rs"),
+        )
+        .expect("quick_terminal source readable");
+        let shown_start = src.find("fn shown_for").expect("shown_for exists");
+        let hidden_start = src[shown_start..]
+            .find("fn hidden_for")
+            .map(|i| shown_start + i)
+            .expect("hidden_for follows shown_for");
+        let shown_for_body = &src[shown_start..hidden_start];
+        assert!(
+            shown_for_body
+                .contains("quick_terminal_target_width(work.width, scale, self.quick_look_state.is_open())"),
+            "shown_for must use the QuickLook-aware width helper, otherwise rail previews stay trapped in the 760px ghost session"
+        );
     }
 }
