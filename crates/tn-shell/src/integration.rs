@@ -46,7 +46,7 @@ fi
 
 # Tn shell integration
 __tn_nonce='__NONCE__'
-__tn_in_cmd=0
+__tn_in_cmd=1
 
 # Escape a command line for OSC 633;E.
 __tn_esc() {
@@ -75,17 +75,23 @@ trap '__tn_pe' DEBUG
 # precmd: emit OSC 133;D (exit code) + Cwd + OSC 133;A (prompt start).
 # MUST capture $? first - reading anything else resets it.
 __tn_pc() {
-    __tn_in_cmd=0
     local __tn_code=$?
     printf '\033]133;D;%s\007' "$__tn_code"
     printf '\033]633;P;Cwd=%s\007' "$PWD"
     printf '\033]133;A\007'
 }
 
+# Open command capture only after every user-defined PROMPT_COMMAND entry has
+# finished. Resetting in __tn_pc would misclassify prompt helpers (for example
+# a terminal-title printf) as the next user command.
+__tn_prompt_done() {
+    __tn_in_cmd=0
+}
+
 if [ -n "$PROMPT_COMMAND" ]; then
-    PROMPT_COMMAND="__tn_pc;${PROMPT_COMMAND}"
+    PROMPT_COMMAND="__tn_pc;${PROMPT_COMMAND%;};__tn_prompt_done"
 else
-    PROMPT_COMMAND="__tn_pc"
+    PROMPT_COMMAND="__tn_pc;__tn_prompt_done"
 fi
 
 # Append B (command start) marker after the prompt text.
@@ -248,6 +254,61 @@ fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bash_executable() -> Option<std::path::PathBuf> {
+        #[cfg(windows)]
+        {
+            [
+                r"C:\Program Files\Git\bin\bash.exe",
+                r"C:\Program Files\Git\usr\bin\bash.exe",
+            ]
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .find(|path| path.is_file())
+        }
+
+        #[cfg(not(windows))]
+        {
+            Some(std::path::PathBuf::from("bash"))
+        }
+    }
+
+    #[test]
+    fn bash_prompt_commands_are_not_reported_as_user_commands() {
+        let Some(bash) = bash_executable() else {
+            eprintln!("skipping Bash integration test: bash executable not found");
+            return;
+        };
+
+        let integration = Integration::new();
+        let mut script = String::from("PROMPT_COMMAND='printf \"TITLE\\n\"'\n");
+        script.push_str(&integration.bash());
+        script.push_str(
+            "\neval \"$PROMPT_COMMAND\"\nprintf 'USER_OUTPUT\\n'\neval \"$PROMPT_COMMAND\"\n",
+        );
+
+        let output = std::process::Command::new(bash)
+            .args(["--noprofile", "--norc", "-c", &script])
+            .env("HOME", std::env::temp_dir().join("tn-shell-empty-home"))
+            .output()
+            .expect("run Bash integration script");
+        assert!(
+            output.status.success(),
+            "bash failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let commands: Vec<String> = crate::ShellParser::new()
+            .advance(&output.stdout)
+            .into_iter()
+            .filter_map(|event| match event {
+                crate::BlockEvent::CommandLine(command) => Some(command),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(commands, vec!["printf 'USER_OUTPUT\\n'"]);
+    }
 
     #[test]
     fn bash_script_has_markers_and_nonce() {
