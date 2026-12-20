@@ -1,5 +1,4 @@
-//! Embedded SVG asset source: the Calm Glass line-icon set + a dynamically
-//! generated context-usage ring.
+//! Embedded SVG icons.
 //!
 //! gpui's `svg()` element renders an SVG to an **alpha mask** tinted by the
 //! element's `text_color` (colors in the SVG are ignored — only coverage
@@ -10,8 +9,6 @@
 //!
 //! Paths the renderer understands (see [`Assets::load`]):
 //!   - `icons/<name>.svg`         — a static line icon from [`ICON_BODIES`]
-//!   - `ring/track.svg`           — the full-circle usage-ring track
-//!   - `ring/<pct>.svg`           — the usage-ring arc filled to `<pct>` (0–100)
 
 use std::borrow::Cow;
 
@@ -140,25 +137,6 @@ fn icon_svg(body: &str) -> String {
     )
 }
 
-const RING_R: f32 = 15.0;
-
-/// The full-circle ring track (a 36×36 stroked circle).
-fn ring_track_svg() -> String {
-    format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" fill="none"><circle cx="18" cy="18" r="{RING_R}" stroke="#ffffff" stroke-width="3"/></svg>"##
-    )
-}
-
-/// The ring arc filled to `pct` (0–100), starting at the top and going
-/// clockwise (`rotate(-90)`), with a rounded cap — the context-usage indicator.
-fn ring_arc_svg(pct: f32) -> String {
-    let circumference = 2.0 * std::f32::consts::PI * RING_R; // ≈ 94.25
-    let offset = circumference * (1.0 - (pct / 100.0).clamp(0.0, 1.0));
-    format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" fill="none"><circle cx="18" cy="18" r="{RING_R}" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-dasharray="{circumference:.2}" stroke-dashoffset="{offset:.2}" transform="rotate(-90 18 18)"/></svg>"##
-    )
-}
-
 /// The embedded asset source. Register once via `Application::with_assets`.
 pub struct Assets;
 
@@ -173,20 +151,6 @@ impl AssetSource for Assets {
                 return Ok(Some(Cow::Owned(icon_svg(body).into_bytes())));
             }
             return Ok(None);
-        }
-        // Usage ring: ring/track.svg or ring/<pct>.svg
-        if let Some(spec) = path
-            .strip_prefix("ring/")
-            .and_then(|p| p.strip_suffix(".svg"))
-        {
-            let svg = if spec == "track" {
-                ring_track_svg()
-            } else if let Ok(pct) = spec.parse::<f32>() {
-                ring_arc_svg(pct)
-            } else {
-                return Ok(None);
-            };
-            return Ok(Some(Cow::Owned(svg.into_bytes())));
         }
         Ok(None)
     }
@@ -214,16 +178,6 @@ pub fn icon(name: &str, size: f32) -> Svg {
         .flex_none()
 }
 
-/// Asset path for the usage-ring arc at `pct` (0–100).
-pub fn ring_path(pct: u32) -> SharedString {
-    SharedString::from(format!("ring/{}.svg", pct.min(100)))
-}
-
-/// Asset path for the full-circle usage-ring track.
-pub fn ring_track_path() -> SharedString {
-    SharedString::from("ring/track.svg")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,15 +196,4 @@ mod tests {
         assert!(Assets.load("totally/other.png").unwrap().is_none());
     }
 
-    #[test]
-    fn ring_arc_offset_tracks_percent() {
-        let full = 2.0 * std::f32::consts::PI * RING_R;
-        // 0% → dashoffset == full circumference (nothing drawn).
-        assert!(ring_arc_svg(0.0).contains(&format!("stroke-dashoffset=\"{full:.2}\"")));
-        // 100% → dashoffset 0 (full ring).
-        assert!(ring_arc_svg(100.0).contains("stroke-dashoffset=\"0.00\""));
-        // track + arc both load
-        assert!(Assets.load("ring/track.svg").unwrap().is_some());
-        assert!(Assets.load("ring/42.svg").unwrap().is_some());
-    }
 }

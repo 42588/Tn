@@ -1,4 +1,4 @@
-//! Theme schema: ANSI 16 + terminal colors + UI chrome + window/agent accents.
+//! Theme schema: ANSI 16 + terminal colors + UI chrome + window accents.
 //!
 //! A theme is a **complete document** (like the bundled `tn-dark.toml`). On load,
 //! a missing or malformed theme falls back wholesale to the built-in Tn Dark;
@@ -147,49 +147,6 @@ pub struct UiColors {
     pub window: WindowChrome,
 }
 
-/// AI agent accent colors. `[agents]`.
-///
-/// Built-in `claude`/`codex` stay named for back-compat with existing themes;
-/// any **other** agent id gets an accent via `[agents] <id> = "#RRGGBB"` (captured
-/// in [`by_id`](Self::by_id)). Prefer [`accent_for`](Self::accent_for) over the
-/// named fields — it's the agent-agnostic lookup the UI uses, falling back to the
-/// agent descriptor's default accent when the theme specifies none.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct AgentColors {
-    pub claude: Color,
-    pub codex: Color,
-    /// Accents for additional agents, keyed by `AgentId` string. Populated from
-    /// any `[agents]` key that isn't `claude`/`codex`.
-    #[serde(flatten, default)]
-    pub by_id: std::collections::HashMap<String, Color>,
-}
-
-impl Default for AgentColors {
-    fn default() -> Self {
-        // 磷光身份色(与 tn-dark.toml [agents] 同值)。曾是 Tokyo 调
-        // #F0916D/#73DACA,主题缺 [agents] 段时把旧色漏到真机(差异总结 §1)。
-        Self {
-            claude: Color::new(0xC9, 0xA8, 0xFF),
-            codex: Color::new(0x6F, 0xB3, 0xE8),
-            by_id: std::collections::HashMap::new(),
-        }
-    }
-}
-
-impl AgentColors {
-    /// The theme's accent override for an agent id, if any. `None` means "no
-    /// theme opinion" → the caller uses the agent descriptor's default accent.
-    /// Built-in `claude`/`codex` always return their (possibly themed) named
-    /// field; other ids read the [`by_id`](Self::by_id) map.
-    pub fn accent_for(&self, id: &str) -> Option<Color> {
-        match id {
-            "claude" => Some(self.claude),
-            "codex" => Some(self.codex),
-            other => self.by_id.get(other).copied(),
-        }
-    }
-}
-
 /// A complete color theme. See `config/themes/tn-dark.toml` for the canonical
 /// example and the authoritative default.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -200,8 +157,6 @@ pub struct Theme {
     pub ansi: Ansi16,
     pub terminal: TerminalColors,
     pub ui: UiColors,
-    #[serde(default)]
-    pub agents: AgentColors,
 }
 
 impl Theme {
@@ -241,27 +196,6 @@ mod tests {
         assert_eq!(t.ui.accent, Color::new(0x5B, 0xE7, 0xC4));
         assert_eq!(t.ui.window.backdrop, Backdrop::Solid); // 不透明仪器舱体(契约 1)
         assert!((t.ui.window.opacity - 1.0).abs() < 1e-6);
-        assert_eq!(t.agents.claude, Color::new(0xC9, 0xA8, 0xFF)); // 磷光紫
-    }
-
-    #[test]
-    fn agent_accents_open_to_arbitrary_ids() {
-        // Built-in claude/codex stay named; a third agent gets an accent via an
-        // arbitrary `[agents]` key, captured (flattened) into `by_id` and read by
-        // `accent_for`.
-        let a: AgentColors =
-            toml::from_str("claude=\"#f0916d\"\ncodex=\"#73daca\"\ngemini=\"#4488ff\"\n")
-                .expect("agent colors parse");
-        assert_eq!(a.accent_for("claude"), Some(Color::new(0xF0, 0x91, 0x6D)));
-        assert_eq!(a.accent_for("codex"), Some(Color::new(0x73, 0xDA, 0xCA)));
-        assert_eq!(a.accent_for("gemini"), Some(Color::new(0x44, 0x88, 0xFF)));
-        assert_eq!(a.by_id.len(), 1); // only the non-builtin key lands in by_id
-                                      // An agent with no theme entry → None (caller uses the descriptor default).
-        assert_eq!(a.accent_for("aider"), None);
-        // Defaults still hold when only builtins are present(磷光身份色)。
-        let d = AgentColors::default();
-        assert_eq!(d.accent_for("claude"), Some(Color::new(0xC9, 0xA8, 0xFF)));
-        assert_eq!(d.accent_for("gemini"), None);
     }
 
     #[test]
@@ -274,7 +208,7 @@ mod tests {
 
     #[test]
     fn missing_optional_sections_inherit_defaults() {
-        // A theme that omits [agents] and [ui.window] still parses; those use
+        // A theme that omits [ui.window] still parses; those use
         // their Default. (All required sections present.)
         let mut toml = String::from("name = \"Mini\"\n");
         toml.push_str("[ansi]\n");
@@ -302,7 +236,6 @@ mod tests {
         toml.push_str("[ui]\nchrome_bg=\"#000000\"\nsurface_1=\"#111111\"\nsurface_2=\"#222222\"\nforeground=\"#FFFFFF\"\nmuted=\"#888888\"\nborder=\"#333333\"\naccent=\"#7AA2F7\"\naccent_alt=\"#BB9AF7\"\ntab_active_bg=\"#000000\"\ntab_inactive_fg=\"#888888\"\nblock_border=\"#333333\"\nblock_success=\"#00FF00\"\nblock_error=\"#FF0000\"\nblock_running=\"#0000FF\"\npalette_bg=\"#111111\"\npalette_selected=\"#222222\"\n");
         let t = Theme::from_toml_str(&toml).expect("mini theme parses");
         assert_eq!(t.name, "Mini");
-        assert_eq!(t.agents, AgentColors::default());
         assert_eq!(t.ui.window, WindowChrome::default());
     }
 }

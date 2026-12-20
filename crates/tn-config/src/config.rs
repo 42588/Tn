@@ -27,12 +27,8 @@ pub struct Config {
     pub editor: Editor,
     #[serde(default)]
     pub quick_terminal: QuickTerminal,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_profiles")]
     pub profiles: Vec<Profile>,
-    /// User-declared agent types (`[[agents]]`) — identity + capabilities for the
-    /// Agent Host, so a new agent appears in Tn from config alone (no code change).
-    #[serde(default)]
-    pub agents: Vec<AgentManifest>,
     #[serde(default)]
     pub actions: Vec<Action>,
     #[serde(default)]
@@ -59,51 +55,22 @@ pub fn profiles_toml_fragment(profiles: &[Profile]) -> Result<String, toml::ser:
     toml::to_string(&Fragment { profiles })
 }
 
-/// Serialize `agents` as one or more `[[agents]]` TOML blocks — used to **append**
-/// a user-created agent (the in-app "添加 Agent" form) to an existing `config.toml`
-/// without rewriting (and losing the comments in) the rest of the file. `None`
-/// fields are omitted by the TOML serializer, so a minimal agent emits just its
-/// `id` / `aliases` / `manages_own_cursor` / `capabilities`.
-pub fn agents_toml_fragment(agents: &[AgentManifest]) -> Result<String, toml::ser::Error> {
-    #[derive(Serialize)]
-    struct Fragment<'a> {
-        agents: &'a [AgentManifest],
-    }
-    toml::to_string(&Fragment { agents })
-}
-
-/// How a pane's usage pill presents its readout. Clicking the pill cycles
-/// through the concrete modes **per pane** (runtime, in memory); these values are
-/// the *starting* mode for a new pane, chosen by config.
-/// - `auto` (default): detect from the agent's auth — a subscription login
-///   (Claude Pro/Max, ChatGPT) shows context `%`, a metered API key shows `$`.
-///   Members and API users each get the right thing with zero config.
-/// - `api`: always the USD cost estimate (`$0.00` for an unpriced/proxy model).
-/// - `subscription`: always the context-usage percentage.
-/// - `tokens`: always the session's total token throughput.
-///
-/// Set the global starting default via `[general].billing_mode`, or per agent via
-/// `claude_billing` / `codex_billing` (a window can mix a subscription Claude and
-/// an API Codex). The per-pane click overrides the starting default at runtime.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BillingMode {
-    /// Detect from the agent's auth (the smart default — zero config).
-    #[default]
-    Auto,
-    /// Always show the estimated USD cost.
-    Api,
-    /// Always show the context-usage percentage.
-    Subscription,
-    /// Always show the session's total token throughput.
-    Tokens,
+// 跳过旧版智能体配置，保留其他会话和用户设置。
+fn deserialize_profiles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Profile>, D::Error> {
+    Vec::<toml::Value>::deserialize(d)?
+        .into_iter()
+        .filter(|p| {
+            p.get("kind").and_then(toml::Value::as_str) != Some("agent") && p.get("agent").is_none()
+        })
+        .map(|p| p.try_into().map_err(serde::de::Error::custom))
+        .collect()
 }
 
 /// `[general]`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct General {
-    /// Scrollback lines retained per session (the agent/shell history you can wheel
+    /// Scrollback lines retained per session (the shell history you can wheel
     /// back through). Wired at `terminal_view`'s `Terminal::with_scrollback`. Grows
     /// lazily (memory scales with actual output, not the cap) and a backgrounded
     /// tab's grid is parked to disk (`swap_out_async`), so a generous default is
@@ -112,73 +79,16 @@ pub struct General {
     pub scrollback_lines: usize,
     /// Confirm before closing a session that is still running (not yet wired).
     pub confirm_close: bool,
-    /// Starting usage-pill mode for a new pane (see [`BillingMode`]); default
-    /// `auto`. Each pane can then cycle its own pill at runtime by clicking it.
-    #[serde(default)]
-    pub billing_mode: BillingMode,
-    /// Refresh the usage-ring pricing/context table from a public price list on
-    /// startup (LiteLLM JSON; cached, with a built-in fallback so offline still
-    /// works). Default `true`. Set `false` to stay fully offline on the bundled
-    /// table. See [`pricing_url`](Self::pricing_url).
-    #[serde(default = "default_true")]
-    pub pricing_auto_refresh: bool,
-    /// Where to fetch the pricing table (LiteLLM's public `model_prices_and_
-    /// context_window.json`). Overridable so a moved URL is fixable without a
-    /// rebuild; an unreachable URL just leaves the built-in fallback in place.
-    #[serde(default = "default_pricing_url")]
-    pub pricing_url: String,
-    /// Per-agent starting-mode overrides of [`billing_mode`]. `None` (default)
-    /// inherits the global value. Lets one window default a Claude Pro/Max member
-    /// to `%` and a Codex API user to `$` (or `tokens` for a proxy model).
-    #[serde(default)]
-    pub claude_billing: Option<BillingMode>,
-    #[serde(default)]
-    pub codex_billing: Option<BillingMode>,
-    /// Agent-agnostic per-id billing overrides, keyed by `AgentId` string
-    /// (`[general.billing] gemini = "subscription"`). Wins over the legacy
-    /// `claude_billing`/`codex_billing` fields. Prefer [`billing_for`](Self::billing_for).
-    #[serde(default)]
-    pub billing: std::collections::HashMap<String, BillingMode>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-/// LiteLLM's public, community-maintained price + context-window list (covers
-/// Anthropic, OpenAI/Codex, and more). Costs are per token; tn-agent converts.
-fn default_pricing_url() -> String {
-    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
-        .to_string()
 }
 
 impl Default for General {
     fn default() -> Self {
         Self {
-            // 5k truncated long agent conversations (BUG: 历史「太长就看不到」). Lazy
+            // 5k truncated long sessions (BUG: 历史「太长就看不到」). Lazy
             // allocation + disk-park of idle tabs make 50k affordable.
             scrollback_lines: DEFAULT_SCROLLBACK_LINES,
             confirm_close: true,
-            pricing_auto_refresh: default_true(),
-            pricing_url: default_pricing_url(),
-            billing_mode: BillingMode::default(),
-            claude_billing: None,
-            codex_billing: None,
-            billing: std::collections::HashMap::new(),
         }
-    }
-}
-
-impl General {
-    /// Starting billing-mode override for an agent id: the agent-agnostic
-    /// `[general.billing]` map wins, then the legacy `claude_billing` /
-    /// `codex_billing` fields, else `None` (inherit the global `billing_mode`).
-    pub fn billing_for(&self, id: &str) -> Option<BillingMode> {
-        self.billing.get(id).copied().or_else(|| match id {
-            "claude" => self.claude_billing,
-            "codex" => self.codex_billing,
-            _ => None,
-        })
     }
 }
 
@@ -309,7 +219,6 @@ pub enum ProfileKind {
     Shell,
     Wsl,
     Ssh,
-    Agent,
 }
 
 /// A session launcher entry (`[[profiles]]`). Consumed by the M4 command
@@ -332,60 +241,9 @@ pub struct Profile {
     #[serde(default)]
     pub user: Option<String>,
     #[serde(default)]
-    pub agent: Option<String>,
-    #[serde(default)]
     pub accent: Option<Color>,
     #[serde(default)]
     pub glyph: Option<String>,
-}
-
-/// A user-declared agent type (`[[agents]]`): identity + presentation + capability
-/// flags. Lets a new agent enter the Agent Host from config alone — launcher tile,
-/// header accent, and capability slots — without a code change (the "config-level"
-/// access tier). Telemetry (usage) still needs a built-in or external adapter; a
-/// config-only agent hosts as a terminal (+ activity rail). `capabilities` lists the
-/// enabled slots beyond the always-on `terminal` + `cwd_sync` + `git_diff` baseline
-/// (e.g. `["usage", "transcript"]`). Non-PTY runtimes are opt-in through
-/// `runtime_support`; networked runtimes still default to denied unless
-/// `allow_network = true` is present, and the host layer must ask the user before
-/// connecting.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub struct AgentManifest {
-    pub id: String,
-    #[serde(default)]
-    pub label: Option<String>,
-    #[serde(default)]
-    pub short: Option<String>,
-    /// Command substrings that identify this agent (defaults to `[id]`).
-    #[serde(default)]
-    pub aliases: Vec<String>,
-    #[serde(default)]
-    pub accent: Option<Color>,
-    #[serde(default)]
-    pub glyph: Option<String>,
-    /// The agent paints its own cursor (Ink TUI) → the terminal hides its block.
-    #[serde(default)]
-    pub manages_own_cursor: bool,
-    /// Extra capability slots enabled beyond the terminal baseline.
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-    /// Runtime locations/protocols this agent supports. Empty = PTY family
-    /// (`local_pty`, `wsl_pty`, `ssh_pty`) for backward compatibility.
-    #[serde(default)]
-    pub runtime_support: Vec<String>,
-    /// Whether this manifest may request networked runtimes (`http`,
-    /// `websocket`, `remote_daemon`). False by default: network access is denied.
-    /// True still means "requires user confirmation", not silent allow.
-    #[serde(default)]
-    pub allow_network: bool,
-    /// Optional stdio/JSONL **telemetry sidecar** command. When set, a launched
-    /// pane for this agent spawns it and reads realtime [`AgentEvent`]s (usage /
-    /// transcript / status / permission) — the realtime (observation) tier
-    /// **without** a built-in adapter. Whitespace-split into argv. A sidecar whose
-    /// `runtime_support` is networked (`http`/`websocket`/`remote_daemon`) only
-    /// spawns after user confirmation (and only if `allow_network = true`).
-    #[serde(default)]
-    pub sidecar: Option<String>,
 }
 
 /// A named action (`[[actions]]`): `{ id, command }`. A command may carry args
@@ -422,12 +280,7 @@ mod tests {
         let c = Config::from_toml_str(DEFAULT_CONFIG_TOML).expect("default config.toml parses");
         assert_eq!(c.font.family, "JetBrainsMono Nerd Font");
         assert_eq!(c.appearance.theme, "Tn Dark");
-        // Template ships one generic Agent profile (no Claude/Codex tiles) + keybindings.
-        assert!(c
-            .profiles
-            .iter()
-            .any(|p| p.kind == ProfileKind::Agent && p.agent.as_deref() == Some("agent")));
-        assert!(c.agents.iter().any(|a| a.id == "agent"));
+        // Template ships the default keybindings.
         assert!(c.keybindings.iter().any(|k| k.id == "new_tab"));
         assert_eq!(
             c.general.scrollback_lines, 50_000,
@@ -532,7 +385,6 @@ mod tests {
             distro: None,
             host: Some("ex.com:2222".into()),
             user: Some("ubuntu".into()),
-            agent: None,
             accent: Some(Color::new(0x7A, 0xA2, 0xF7)),
             glyph: None,
         };
@@ -555,102 +407,26 @@ mod tests {
     }
 
     #[test]
-    fn billing_mode_defaults_and_per_agent_overrides() {
-        // Default: global api, no per-agent overrides (inherit).
-        let c = Config::default();
-        assert_eq!(c.general.billing_mode, BillingMode::Auto); // smart default
-        assert_eq!(c.general.claude_billing, None);
-        assert_eq!(c.general.codex_billing, None);
-        // The owner's case: subscription Claude (%) + token-throughput Codex.
-        let c = Config::from_toml_str(
-            "[general]\nclaude_billing = \"subscription\"\ncodex_billing = \"tokens\"\n",
+    fn legacy_profiles_do_not_replace_user_settings() {
+        let cfg = Config::from_toml_str(
+            r#"
+[font]
+size = 21.0
+[[agents]]
+id = "old"
+[[profiles]]
+name = "old"
+kind = "agent"
+command = "old"
+[[profiles]]
+name = "remote"
+kind = "ssh"
+host = "example.org"
+"#,
         )
-        .expect("per-agent billing parses");
-        assert_eq!(c.general.billing_mode, BillingMode::Auto); // inherited
-        assert_eq!(c.general.claude_billing, Some(BillingMode::Subscription));
-        assert_eq!(c.general.codex_billing, Some(BillingMode::Tokens));
-        // The agent-agnostic accessor reads the legacy fields by id.
-        assert_eq!(
-            c.general.billing_for("claude"),
-            Some(BillingMode::Subscription)
-        );
-        assert_eq!(c.general.billing_for("codex"), Some(BillingMode::Tokens));
-        assert_eq!(c.general.billing_for("gemini"), None);
-    }
-
-    #[test]
-    fn agents_manifest_parses_and_defaults_empty() {
-        // No `[[agents]]` → empty (built-ins come from code, not config).
-        assert!(Config::default().agents.is_empty());
-        let c = Config::from_toml_str(
-            "[[agents]]\nid = \"gemini\"\nlabel = \"Gemini CLI\"\naliases = [\"gemini\"]\ncapabilities = [\"usage\"]\nmanages_own_cursor = true\n",
-        )
-        .expect("agent manifest parses");
-        assert_eq!(c.agents.len(), 1);
-        assert_eq!(c.agents[0].id, "gemini");
-        assert_eq!(c.agents[0].label.as_deref(), Some("Gemini CLI"));
-        assert!(c.agents[0].manages_own_cursor);
-        assert_eq!(c.agents[0].capabilities, vec!["usage".to_string()]);
-        assert!(c.agents[0].runtime_support.is_empty());
-        assert!(!c.agents[0].allow_network);
-        assert_eq!(c.agents[0].sidecar, None); // no sidecar by default
-    }
-
-    #[test]
-    fn agents_manifest_sidecar_parses_and_roundtrips() {
-        // A telemetry sidecar command survives parse + fragment round-trip (so the
-        // realtime tier is reachable from config alone).
-        let c = Config::from_toml_str(
-            "[[agents]]\nid = \"gemini\"\nsidecar = \"gemini-telemetry --json\"\n",
-        )
-        .expect("sidecar manifest parses");
-        assert_eq!(
-            c.agents[0].sidecar.as_deref(),
-            Some("gemini-telemetry --json")
-        );
-        let frag = agents_toml_fragment(&c.agents).expect("serializes");
-        let back = Config::from_toml_str(&frag).expect("fragment is valid toml");
-        assert_eq!(
-            back.agents[0].sidecar.as_deref(),
-            Some("gemini-telemetry --json")
-        );
-    }
-
-    #[test]
-    fn agents_manifest_parses_runtime_and_network_policy() {
-        let c = Config::from_toml_str(
-            "[[agents]]\nid = \"bridge\"\nruntime_support = [\"structured\", \"http\", \"websocket\"]\nallow_network = true\ncapabilities = [\"usage\", \"permission_prompts\"]\n",
-        )
-        .expect("agent runtime manifest parses");
-        let agent = &c.agents[0];
-        assert_eq!(
-            agent.runtime_support,
-            vec![
-                "structured".to_string(),
-                "http".to_string(),
-                "websocket".to_string(),
-            ]
-        );
-        assert!(agent.allow_network);
-        assert_eq!(
-            agent.capabilities,
-            vec!["usage".to_string(), "permission_prompts".to_string()]
-        );
-    }
-
-    #[test]
-    fn billing_open_to_arbitrary_ids_and_overrides_legacy() {
-        // `[general.billing]` keys any agent id; it also wins over the legacy
-        // claude_billing field for the same agent.
-        let c = Config::from_toml_str(
-            "[general]\nclaude_billing = \"tokens\"\n[general.billing]\nclaude = \"subscription\"\ngemini = \"api\"\n",
-        )
-        .expect("per-id billing parses");
-        assert_eq!(
-            c.general.billing_for("claude"),
-            Some(BillingMode::Subscription)
-        ); // map wins
-        assert_eq!(c.general.billing_for("gemini"), Some(BillingMode::Api));
-        assert_eq!(c.general.billing_for("aider"), None);
+        .unwrap();
+        assert_eq!(cfg.font.size, 21.0);
+        assert_eq!(cfg.profiles.len(), 1);
+        assert_eq!(cfg.profiles[0].kind, ProfileKind::Ssh);
     }
 }

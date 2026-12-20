@@ -7,7 +7,7 @@
 //! 铁律(实现边界):
 //!  - 不进 terminal grid、不写 buffer、不遮 prompt/光标/选区/浮层。
 //!  - 上下文来自结构化事件(OSC 133 OutputStart/CommandFinished + 键入信号),
-//!    不扫描输出文本;宠物只订阅,绝不反向影响 PTY/shell/agent。
+//!    不扫描输出文本;宠物只订阅,绝不反向影响 PTY/shell。
 //!  - 固定 100×84 容器,杜绝布局抖动;品种生命周期 = 终端进程生命周期。
 //!  - 状态优先级 Drag > Play > Error/Success > Running > Typing > Hover >
 //!    Sleep > Idle(Play=双击逗弄;Sleep=长空闲打盹,任何活动唤醒)。

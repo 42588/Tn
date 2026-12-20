@@ -608,7 +608,7 @@ impl ExplorerView {
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res {
                 // 噪声目录(.git 每次 git op 都抖、build/dep 巨大且无关)不触发重建;
-                // 与 agent rail watcher 共用 gitutil::is_noise_path(审查⑨ 去重)。
+                // 与 Git rail watcher 共用 gitutil::is_noise_path(审查⑨ 去重)。
                 if ev.paths.iter().any(|p| gitutil::is_noise_path(p)) {
                     return;
                 }

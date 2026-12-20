@@ -3,7 +3,7 @@
 //! arrangement can be recalled later.
 //!
 //! A running shell session can't be serialized — loading a layout **re-spawns**
-//! each pane from its launcher (Agent / pwsh / WSL), not its session
+//! each pane from its launcher (pwsh / WSL), not its session
 //! content. The serializable tree ([`LayoutNode`]) mirrors `workspace::Node`, but
 //! its leaves carry a [`LayoutPane`] (enough to rebuild a `LaunchSpec`) instead of
 //! a live `PaneId`. Persisted as JSON at `%APPDATA%\Tn\layouts.json`.
@@ -11,7 +11,6 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use tn_agent::AgentId;
 
 use crate::terminal_view::{FileNamespace, LaunchSpec};
 
@@ -31,10 +30,9 @@ pub struct LayoutPane {
     pub env: Vec<(String, String)>,
     #[serde(default)]
     pub integrate_pwsh: bool,
-    /// The launch-intent agent id (for example `"agent"` or any registered id), or
-    /// `None` for a plain shell. Stored as the raw `AgentId` string — open by design.
-    #[serde(default)]
-    pub agent: Option<String>,
+    // 识别旧布局，防止恢复时执行已移除的命令。
+    #[serde(default, rename = "agent", skip_serializing_if = "Option::is_none")]
+    legacy_agent: Option<String>,
 }
 
 impl LayoutPane {
@@ -48,12 +46,14 @@ impl LayoutPane {
                 crate::terminal_view::ShellIntegration::Pwsh => "pwsh".to_string(),
                 crate::terminal_view::ShellIntegration::Bash => "bash".to_string(),
             }),
-            // Open: the agent id string is the wire form — no per-agent arm.
-            agent: s.agent.as_ref().map(|a| a.as_str().to_string()),
+            legacy_agent: None,
         }
     }
 
     pub fn to_spec(&self) -> LaunchSpec {
+        if self.legacy_agent.is_some() {
+            return LaunchSpec::pwsh();
+        }
         let shell_integration = match self.shell_integration.as_deref() {
             Some("pwsh") => Some(crate::terminal_view::ShellIntegration::Pwsh),
             Some("bash") => Some(crate::terminal_view::ShellIntegration::Bash),
@@ -83,7 +83,6 @@ impl LayoutPane {
             env: self.env.clone(),
             integrate_pwsh: self.integrate_pwsh,
             shell_integration,
-            agent: self.agent.as_deref().map(AgentId::new),
             ssh: None,
             cwd: None,
             file_namespace,
@@ -175,22 +174,28 @@ mod tests {
         let p = LayoutPane {
             program: "powershell.exe".into(),
             args: vec!["-NoLogo".into()],
-            // Arbitrary launch env: the field is generic plumbing (any agent may
-            // declare `default_env`); it round-trips regardless of contents.
             env: vec![("TN_EXAMPLE".into(), "1".into())],
             integrate_pwsh: true,
             shell_integration: None,
-            agent: Some("claude".into()),
+            legacy_agent: None,
         };
         let spec = p.to_spec();
-        assert_eq!(spec.agent, Some(AgentId::new("claude")));
         assert_eq!(spec.env, vec![("TN_EXAMPLE".into(), "1".into())]);
         assert!(spec.ssh.is_none());
         let back = LayoutPane::from_spec(&spec);
         assert_eq!(back.program, "powershell.exe");
         assert_eq!(back.env, vec![("TN_EXAMPLE".into(), "1".into())]);
-        assert_eq!(back.agent.as_deref(), Some("claude"));
         assert!(back.integrate_pwsh);
+    }
+
+    #[test]
+    fn legacy_pane_restores_as_plain_shell() {
+        let pane: LayoutPane =
+            serde_json::from_str(r#"{"program":"old","agent":"old","args":["-Command","old"]}"#)
+                .unwrap();
+        let spec = pane.to_spec();
+        assert_eq!(spec.program, "powershell.exe");
+        assert_eq!(spec.args, ["-NoLogo"]);
     }
 
     #[test]
@@ -204,7 +209,7 @@ mod tests {
                     env: vec![],
                     integrate_pwsh: true,
                     shell_integration: None,
-                    agent: None,
+                    legacy_agent: None,
                 }),
                 LayoutNode::Split {
                     row: false,
@@ -215,7 +220,7 @@ mod tests {
                             env: vec![],
                             integrate_pwsh: false,
                             shell_integration: None,
-                            agent: Some("codex".into()),
+                            legacy_agent: None,
                         }),
                         LayoutNode::Pane(LayoutPane {
                             program: "b".into(),
@@ -223,7 +228,7 @@ mod tests {
                             env: vec![],
                             integrate_pwsh: false,
                             shell_integration: None,
-                            agent: None,
+                            legacy_agent: None,
                         }),
                     ],
                     weights: vec![1.0, 1.0],

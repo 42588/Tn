@@ -28,10 +28,6 @@ use gpui::{
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     ScrollDelta, ScrollWheelEvent, SharedString, UTF16Selection, WeakEntity, Window,
 };
-use tn_agent::{
-    AgentAdapter, AgentCapabilities, AgentDescriptor, AgentEvent, AgentId, AgentRegistry,
-    AgentStatus, AiUsage, ExternalProcessAdapter, SidecarLaunch,
-};
 use tn_blocks::BlockModel;
 use tn_config::Loaded;
 use tn_core::{CellRun, GridSize, Palette, ResizeAnchoring, Rgb, SelectKind, Terminal};
@@ -43,11 +39,6 @@ use tn_shell::Integration;
 
 use crate::block_view;
 
-/// Emitted when a pane's AI-usage readout changes, so the workspace status bar
-/// (which renders the *focused* pane's usage) can repaint without re-rendering
-/// on every terminal frame.
-pub struct UsageUpdated;
-
 /// Emitted when the change watcher detects filesystem modifications in the pane's
 /// cwd — the workspace uses this to refresh the explorer's git-status tags.
 pub struct FilesChanged;
@@ -57,10 +48,10 @@ pub struct CwdChanged;
 
 /// Emitted once the pane's child process exits (detected via ConPTY `try_wait`,
 /// since ConPTY doesn't reliably EOF the reader). The quick terminal listens for
-/// this to fall back to its launcher when the hosted agent/shell exits.
+/// this to fall back to its launcher when the hosted shell exits.
 pub struct ProcessExited;
 
-/// Emitted when a changed-file card in the agent activity rail is clicked — the
+/// Emitted when a changed-file card in the Git activity rail is clicked — the
 /// workspace opens that file in Quick Look on the Diff tab (mockup `.ahint`
 /// 「点卡片 = 速览全 diff」). Carries the absolute path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,8 +117,8 @@ pub(crate) enum SshConnState {
 use crate::perf::PerfStats;
 use crate::style::{col, cola};
 
-mod header; // agent pane header UI (avatar / model / usage ring)
-mod io; // off-thread workers (reader / repaint / blink / exit-watcher / usage poller)
+mod header; // pane header and Git changes
+mod io; // off-thread workers (reader / repaint / blink / exit-watcher)
 mod launch; // LaunchSpec: profile -> spawnable pane
 pub use launch::is_host_process_path;
 pub use launch::FileNamespace;
@@ -195,12 +186,8 @@ const COLS: usize = 110;
 /// sizes to the *inset* area) — all relative to `content_bounds`.
 pub(super) const BODY_PAD_X: f32 = 15.0;
 pub(super) const BODY_PAD_Y: f32 = 11.0;
-const ACTIVITY_RAIL_W: f32 = 212.0;
-/// Below this pane content width the activity rail (本次改动) is dropped so the agent
-/// body keeps a usable width instead of being squeezed to nothing / visually covered
-/// (窄面板自适应:正文为主,rail 为辅). The 248px rail shell plus a comfortable body
-/// minimum — anything narrower and the rail stops earning its space. Restores the
-/// instant the pane widens past it; see [`rail_layout_for_width`].
+const ACTIVITY_RAIL_W: f32 = 248.0;
+/// 窄窗格收起 Git 列表，避免挡住正文。
 const RAIL_MIN_PANE_W: f32 = 560.0;
 
 const MIN_TERMINAL_COLS: usize = 80;
@@ -308,69 +295,20 @@ fn cursor_cell_cols(row: &[tn_core::CellRun], col: usize) -> usize {
     1
 }
 
-fn resize_anchoring_for_pane(agent_active: bool, alt_screen: bool) -> ResizeAnchoring {
-    if agent_active || alt_screen {
+fn resize_anchoring_for_pane(alt_screen: bool) -> ResizeAnchoring {
+    if alt_screen {
         ResizeAnchoring::Bottom
     } else {
         ResizeAnchoring::Top
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ActivityRailLayout {
-    None,
-    Flex,
-    Overlay,
+fn should_render_block_bar(alt_screen: bool) -> bool {
+    !alt_screen
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BodyRegionContainerLayout {
-    Direct,
-    FlexRow,
-    OverlayFlexColumn,
-}
-
-fn activity_rail_layout(
-    agent_active: bool,
-    agent_from_shell: bool,
-    git_diff_capable: bool,
-) -> ActivityRailLayout {
-    if !agent_active || !git_diff_capable {
-        ActivityRailLayout::None
-    } else if agent_from_shell {
-        ActivityRailLayout::Overlay
-    } else {
-        ActivityRailLayout::Flex
-    }
-}
-
-/// 窄面板自适应折叠:drop the rail once the pane is too narrow to host it without
-/// crushing the agent body. `pane_w` is the *stable* pane content width (independent
-/// of whether the rail is currently shown), so this is a single hard threshold with
-/// no hysteresis dance — it only flips when the user actually drags across it, and
-/// restores automatically on widen.
-fn rail_layout_for_width(base: ActivityRailLayout, pane_w: f32) -> ActivityRailLayout {
-    if base != ActivityRailLayout::None && pane_w < RAIL_MIN_PANE_W {
-        ActivityRailLayout::None
-    } else {
-        base
-    }
-}
-
-fn body_region_container_layout(rail_layout: ActivityRailLayout) -> BodyRegionContainerLayout {
-    match rail_layout {
-        ActivityRailLayout::None => BodyRegionContainerLayout::Direct,
-        ActivityRailLayout::Flex => BodyRegionContainerLayout::FlexRow,
-        ActivityRailLayout::Overlay => BodyRegionContainerLayout::OverlayFlexColumn,
-    }
-}
-
-fn terminal_app_owns_viewport(agent_active: bool, alt_screen: bool) -> bool {
-    agent_active || alt_screen
-}
-
-fn should_render_block_bar(agent_active: bool, alt_screen: bool) -> bool {
-    !terminal_app_owns_viewport(agent_active, alt_screen)
+fn show_git_rail(open: bool, pane_width: f32) -> bool {
+    open && pane_width >= RAIL_MIN_PANE_W
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -413,10 +351,6 @@ fn relative_under(path: &Path, base: &Path) -> Option<String> {
     (!rel.is_empty()).then_some(rel)
 }
 
-/// Render one dropped OS path for injection into the input line. Agent panes pass
-/// their working dir as `base` → a path inside the repo becomes **relative**
-/// (cleaner for a repo-scoped agent), anything outside falls back to absolute.
-/// Plain shells pass `base = None` → always absolute. No quoting (per spec). Pure.
 fn render_drop_path(path: &Path, base: Option<&Path>) -> String {
     base.and_then(|b| relative_under(path, b))
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
@@ -465,22 +399,13 @@ struct ScrollbarThumbStyle {
     active_bg: u32,
 }
 
-fn scrollbar_thumb_style(rail_layout: ActivityRailLayout) -> ScrollbarThumbStyle {
-    if rail_layout == ActivityRailLayout::Flex {
-        ScrollbarThumbStyle {
-            width: 3.,
-            margin_right: 3.,
-            idle_bg: 0xffffff08,
-            active_bg: 0xffffff3a,
-        }
-    } else {
+fn scrollbar_thumb_style() -> ScrollbarThumbStyle {
         ScrollbarThumbStyle {
             width: 5.,
             margin_right: 2.,
             idle_bg: crate::style::H2, // SHEET 02 SPEC:thumb = h2
             active_bg: 0xffffff66,
         }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -520,11 +445,6 @@ const CURSOR_GLIDE_MAX_COLS: i64 = 12;
 /// Visual-bell flash duration (see docs/产品体验/终端交互体验.md): a short fade so a bell registers
 /// without being a distraction. ~180ms ≈ a quick blink.
 const BELL_FLASH_MS: u64 = 180;
-/// Sentinel window title a hosted **agent** pane emits *after* the agent exits
-/// (the `-NoExit` pwsh runs it on return). The reader sees this OSC, flags the
-/// pane, and we clear the agent identity — so the header/tab stop pretending the
-/// (now-gone) agent is still running. See [`launch::LaunchSpec`] + `io::spawn_reader`.
-pub(super) const AGENT_EXIT_SENTINEL: &str = "TN::agent-exited";
 
 type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
 
@@ -606,9 +526,8 @@ fn classify_terminal_cursor_motion(
     from: (usize, usize),
     to: (usize, usize),
     focused: bool,
-    force_hide_cursor: bool,
 ) -> TerminalCursorMotionKind {
-    if !focused || force_hide_cursor || from.0 != to.0 {
+    if !focused || from.0 != to.0 {
         return TerminalCursorMotionKind::Snap;
     }
 
@@ -638,7 +557,7 @@ fn classify_terminal_cursor_motion(
 /// and "data is ready" (Ready → real cards).
 #[derive(Debug, Clone)]
 pub enum RailState {
-    /// No agent present (plain shell) → rail not rendered at all.
+    /// Git panel closed → rail not rendered at all.
     Idle,
     /// Background git diff is in flight; UI draws a skeleton placeholder.
     Loading,
@@ -676,14 +595,6 @@ impl RailSource {
     }
 }
 
-/// A network-reaching telemetry sidecar awaiting user confirmation before it
-/// spawns — the default-deny network gate ([`SidecarLaunch::Confirm`]). Carries
-/// the descriptor the confirm action needs to start the [`ExternalProcessAdapter`].
-#[derive(Clone)]
-struct SidecarConfirm {
-    descriptor: AgentDescriptor,
-}
-
 pub struct TerminalView {
     terminal: Arc<Mutex<Terminal>>,
     writer: SharedWriter,
@@ -700,7 +611,7 @@ pub struct TerminalView {
     line_height: f32,
     // Latest OSC window title (OSC 0/2), captured off the reader thread. Kept
     // for future use (tooltips / meaningful program titles); tab labels use the
-    // clean agent/shell name instead, since pwsh's title is the noisy exe path.
+    // clean shell name instead, since pwsh's title is the noisy exe path.
     #[allow(dead_code)]
     title: Arc<Mutex<Option<String>>>,
     // Screen-space bounds of the text content, captured each paint by a canvas
@@ -748,33 +659,8 @@ pub struct TerminalView {
     horizontal_scroll_offset: f32,
     // Horizontal scrollbar drag state: cursor X - thumb left, px.
     horizontal_scrollbar_drag: Option<f32>,
-    // AI usage for this pane (M4): the agent it hosts + its latest usage
-    // snapshot, polled off-thread from the agent's session log. `AgentId` is the
-    // open identity resolved through the registry — no closed enum.
-    agent: Option<AgentId>,
-    /// Hosted inside the ghost terminal (SHEET 04):幽灵窗自带 GHOST_ 头,
-    /// shell 板头由幽灵头取代(agent 头保留 — 用量环不可丢)。
+    rail_open: bool,
     ghost_chrome: bool,
-    usage: Option<AiUsage>,
-    /// Realtime event state from external/sidecar adapters. Built-in log-only
-    /// adapters leave these empty; the header renders them only when present.
-    agent_status: Option<AgentStatus>,
-    agent_model: Option<String>,
-    agent_transcript_tail: Option<String>,
-    agent_permission_prompt: Option<String>,
-    agent_error: Option<String>,
-    /// Per-pane realtime telemetry adapter — a sidecar [`ExternalProcessAdapter`]
-    /// spawned when this agent's manifest declared `sidecar`. Owned here so the
-    /// child process is killed on `clear_agent` / view drop; the agent-event
-    /// poller drains it into [`reduce_agent_event`](Self::reduce_agent_event).
-    realtime_adapter: Option<Arc<dyn AgentAdapter>>,
-    /// A networked sidecar pending user confirmation before spawning (default-deny
-    /// network gate). `None` once spawned, denied, or for local sidecars.
-    sidecar_confirm: Option<SidecarConfirm>,
-    // Activity-rail「本次改动」state machine (mockup `.arail`).
-    // Replaces ad-hoc `Vec` + `Option<PathBuf>` — the render path reads this
-    // pure enum; zero computation inside `render()`. The `files`/`preview`/`root`
-    // live inside `RailState::Ready` so they are always consistent with each other.
     pub(super) rail_state: RailState,
     /// Monotonic generation counter: incremented each time a background refresh
     /// is kicked off. The task captures the generation at spawn; on completion
@@ -782,40 +668,12 @@ pub struct TerminalView {
     /// refresh that finished after a newer one was already dispatched) are
     /// silently dropped. Wrapping on overflow (32-bit on 64-bit hosts → fine).
     rail_generation: usize,
-    /// The directory the change watcher was started on (app cwd at launch, or
-    /// the shell cwd for shell-typed agents). Used as a fallback in
-    /// `refresh_changes` when the blocks model has no known cwd (launched
-    /// agent panes carry no shell integration, so OSC 7 never fires).
+    /// Fallback Git root until the shell reports its cwd.
     rail_cwd: Option<std::path::PathBuf>,
     spawn_cwd: Option<std::path::PathBuf>,
     file_namespace: FileNamespace,
     ssh_cfg: Option<tn_pty::SshConfig>,
-    /// `true` when `agent` was inferred from a **typed shell command** (the user ran
-    /// `claude`/`codex` at a plain-shell prompt — detected via shell-integration's
-    /// command line, not a fragile process walk) rather than from launch intent.
-    /// Such an agent is cleared when its command block finishes (vs launch-intent
-    /// agents, which clear on the [`AGENT_EXIT_SENTINEL`]).
-    agent_from_shell: bool,
-    /// When true, the render reserves 212 px for the activity rail from
-    /// the start so the terminal never resizes when sync_shell_agent
-    /// promotes a shell to an agent, avoiding input lag and the
-    /// stuck-first-character bug.
-    #[allow(dead_code)]
-    integrate_pwsh: bool,
-    /// Working-tree change watcher for the activity rail (本次改动): fires `git diff`
-    /// on file changes (变化即刷新). `Some` only while this pane is an agent; dropping
-    /// it stops watching. Stored so it outlives `new` (a dropped watcher = no events).
     change_watcher: Option<notify::RecommendedWatcher>,
-    // Set by the reader when a hosted agent emits [`AGENT_EXIT_SENTINEL`] on exit
-    // (the `-NoExit` pwsh outlives it). The foreground then clears `agent`/`usage`
-    // so the pane reverts to a plain shell (no stale header). Only agent panes
-    // emit the sentinel, so a plain shell never trips this.
-    agent_exited: Arc<AtomicBool>,
-    // While true, the PTY reader strips CSI 3 J (erase saved lines) before it
-    // reaches alacritty, so main-screen agent repaints can clear the visible grid
-    // without deleting Tn's scrollback.
-    preserve_scrollback_clears: Arc<AtomicBool>,
-    // Set by the reader on a BEL byte; the foreground turns the
     // false->true edge into a flash/beep, then clears it. An atomic (not a wake
     // event) so a bell during a quiet moment still rides the next repaint.
     bell: Arc<AtomicBool>,
@@ -834,38 +692,6 @@ pub struct TerminalView {
     // `[appearance]` bell prefs, resolved once at construction.
     visual_bell: bool,
     audio_bell: bool,
-    // Loaded config kept so a shell-typed agent (sync_shell_agent) can re-resolve
-    // its billing override (`General::billing_for`) and themed accent when it
-    // appears at runtime — agent-agnostic, via the AgentId, no per-agent field.
-    config: Arc<Loaded>,
-    // Global starting usage-pill mode (`[general].billing_mode`); per-agent override
-    // is resolved on demand from `config` by AgentId.
-    billing_mode: tn_config::BillingMode,
-    // Resolved usage billing preference for this pane's agent. The header's right
-    // chip is token-only now, but the value is still derived so existing config
-    // remains accepted and future quota surfaces can read the same preference.
-    usage_mode: tn_config::BillingMode,
-    // 额度面板:clicking the usage readout opens a popover with windowed spend
-    // (5h/日/周, from `tn_ai::usage_windows`, aggregated across all Claude sessions —
-    // account-wide, not per-pane). Computed off-thread on open; `quota_gen` drops
-    // stale background results. `None` = not yet computed.
-    quota_open: bool,
-    quota: Option<tn_ai::usage_windows::UsageWindows>,
-    quota_gen: usize,
-    // Resolved agent presentation, recomputed whenever `agent` changes (construction,
-    // sync_shell_agent, clear_agent) from the descriptor + theme — so the render path
-    // never names a concrete agent. `agent_accent` falls back to `ui_accent` for a
-    // plain shell; `agent_label` is the descriptor label; `agent_manages_cursor` is
-    // the Ink-cursor quirk (replaces the Claude-only `force_hide_cursor`).
-    agent_accent: Rgb,
-    agent_label: Option<SharedString>,
-    agent_short: Option<SharedString>,
-    agent_manages_cursor: bool,
-    // Declared capabilities of the current agent (descriptor) → which Universal
-    // Agent Surface slots render: `usage` gates the header ring/pill, `git_diff`
-    // the activity rail. A config-level agent (no adapter) hosts as a terminal
-    // with the rail but no usage. All-false for a plain shell.
-    agent_caps: AgentCapabilities,
     ui_accent: Rgb,
     // Chrome text colors for pane headers (mockup .phead/.nm/.model use ui.*, not
     // the terminal palette). fg-dim has no theme token → literal in header.rs.
@@ -914,22 +740,6 @@ pub struct TerminalView {
     // C3 success feedback: the auth method that succeeded, appended to the
     // header's "已连接" label (密钥 / 密码 / 交互).
     ssh_conn_method: Option<tn_pty::AuthKind>,
-    // ── 渲染重复诊断探针(`TN_AGENT_DUP=1`,默认关) ─────────────────────────
-    // 内联 agent(Claude/Codex)正文重复/堆叠的归因工具:打印每次 ConPTY
-    // resize 与每次 resize_conpty 长高时 `scroll_up` 把活帧推进 scrollback
-    // 的细节。env 门控,关时零成本。
-    dup_probe: bool,
-    // 上一帧活动栏是否在场(`agent.is_some() && caps.git_diff`),用于探针检测
-    // agent rail 出现/消失。shell-detected agent 走 overlay,不应改变正文宽度。
-    dup_last_rail: bool,
-    // 上一帧光标位置(row, col),用于探针直接捕捉「光标跳回 row 0」这个 bug3 现象,
-    // 无论它是 resize / swap 恢复 / ConPTY 自发 repaint 引起。仅探针开启时有意义。
-    dup_last_cursor: (usize, usize),
-    // 探针:本帧是否触发了 resize(供光标跳变那行日志标注「是不是 resize 引起的」)。
-    dup_resized_this_frame: bool,
-    // Diagnostic frames after a shell command is promoted to an agent surface.
-    // Kept tiny and one-shot so default info logging stays useful without noise.
-    agent_surface_probe_frames: u8,
 }
 
 /// A clean shell name from a program path (`…\powershell.exe` → `pwsh`).
@@ -960,15 +770,6 @@ fn shell_name_of(program: &str) -> String {
     }
 }
 
-fn tail_chars(s: &str, max_chars: usize) -> String {
-    let total = s.chars().count();
-    if total <= max_chars {
-        s.to_string()
-    } else {
-        s.chars().skip(total - max_chars).collect()
-    }
-}
-
 /// Last-resort local pwsh, used when the intended backend can't spawn — keeps
 /// pane construction infallible (it runs in GPUI's non-unwinding callback, where
 /// a panic would abort the process).
@@ -977,34 +778,11 @@ fn fallback_pwsh(size: PtySize) -> LocalPty {
         .expect("fallback pwsh spawn failed")
 }
 
-/// Resolved per-pane agent presentation (from descriptor + theme), produced by
-/// [`TerminalView::resolve_agent_view`] and cached on the view so the render path
-/// never re-resolves or names a concrete agent.
-struct AgentView {
-    accent: Rgb,
-    /// Full descriptor label for the agent header (e.g. "Claude Code").
-    label: SharedString,
-    /// Short descriptor label for the tab (e.g. "Claude").
-    short: SharedString,
-    /// The agent paints its own cursor (Ink TUI) → hide ours.
-    manages_cursor: bool,
-    /// Declared capabilities → which surface slots render.
-    caps: AgentCapabilities,
-    usage_mode: tn_config::BillingMode,
-}
-
 impl TerminalView {
     pub fn new(cx: &mut Context<Self>, config: Arc<Loaded>, launch: LaunchSpec) -> Self {
-        // Captured before spawning the agent so its session log (created moments
-        // later) is reliably newer — that's how the usage poller binds to THIS
-        // pane's session and never a pre-existing one (see spawn_usage_poller).
         let launched_at = SystemTime::now();
-        // Where this pane runs (AgentRuntimeKind) — distinct from its file
-        // namespace. PTY family only for now; logged so "which runtime hosts this
-        // agent" is visible without assuming a local process.
         tracing::debug!(
             program = %launch.program,
-            runtime = ?launch.runtime(),
             namespace = ?launch.file_namespace,
             "spawning pane",
         );
@@ -1130,16 +908,11 @@ impl TerminalView {
             .unwrap_or_default();
         let visual_bell = config.config.appearance.visual_bell;
         let audio_bell = config.config.appearance.audio_bell;
-        let billing_mode = config.config.general.billing_mode;
         let mut term = Terminal::with_scrollback(size, config.config.general.scrollback_lines);
         term.set_palette(palette);
         let terminal = Arc::new(Mutex::new(term));
         let blocks = Arc::new(Mutex::new(BlockModel::new()));
         let title = Arc::new(Mutex::new(None));
-        let agent = launch.agent.clone();
-        let registry = crate::agent_host::agent_registry(cx);
-        let agent_exited = Arc::new(AtomicBool::new(false));
-        let preserve_scrollback_clears = Arc::new(AtomicBool::new(agent.is_some()));
         let bell = Arc::new(AtomicBool::new(false));
         let cmd_done = Arc::new(AtomicBool::new(false));
 
@@ -1151,99 +924,19 @@ impl TerminalView {
             wake_tx,
             title.clone(),
             blocks.clone(),
-            agent_exited.clone(),
             bell.clone(),
             cmd_done.clone(),
-            preserve_scrollback_clears.clone(),
-            registry.clone(),
         );
         Self::spawn_repaint_loop(cx, dirty.clone(), wake_rx, cmd_done);
         Self::spawn_blink_loop(cx);
         // Watch the child so a pane (esp. the quick terminal) can react to its
-        // shell/agent exiting. Harmless for the main window (no subscriber).
+        // shell exiting. Harmless for the main window (no subscriber).
         Self::spawn_exit_watcher(cx, pty.clone());
-
-        // Per-pane AI usage poller — ONLY for a pane launched AS an agent (launch
-        // intent). A plain shell must not masquerade as Claude/Codex just because
-        // a fresh agent session exists for this cwd: that agent is often a
-        // *separate* process (e.g. the dev's own Claude Code editing this repo).
-        // So a plain pwsh pane stays a shell (no agent header, no usage).
-        // The app-wide registry resolves this agent's descriptor (presentation +
-        // capabilities + cursor quirk) and adapter (usage telemetry). Everything
-        // below reads the descriptor/adapter — no concrete agent is named.
-        // Resolve the agent's presentation + capabilities + starting pill mode once.
-        let (agent_accent, agent_label, agent_short, agent_manages_cursor, agent_caps, usage_mode) =
-            match &agent {
-                Some(id) => {
-                    let v =
-                        Self::resolve_agent_view(id, &config, &registry, ui_accent, billing_mode);
-                    (
-                        v.accent,
-                        Some(v.label),
-                        Some(v.short),
-                        v.manages_cursor,
-                        v.caps,
-                        v.usage_mode,
-                    )
-                }
-                None => (
-                    ui_accent,
-                    None,
-                    None,
-                    false,
-                    AgentCapabilities::default(),
-                    tn_config::BillingMode::default(),
-                ),
-            };
-        // For launched agents: stash the launch cwd so refresh_changes has a fallback
-        // when the blocks model returns no cwd (no shell integration -> no OSC 7).
         let rail_cwd = if launch.file_namespace == FileNamespace::Host {
             launch.cwd.clone().or_else(|| std::env::current_dir().ok())
         } else {
             None
         };
-        let mut change_watcher = None;
-        let mut realtime_adapter: Option<Arc<dyn AgentAdapter>> = None;
-        let mut sidecar_confirm: Option<SidecarConfirm> = None;
-        if let Some(id) = &agent {
-            // Usage binds to the session THIS pane launches (newest log created
-            // at/after `launched_at`), not whatever's newest in the cwd — a dev
-            // Claude editing this very repo must not hijack a fresh pane's readout
-            // (see tn_ai::resolve_pane_session). cwd-independent: hosted agent panes
-            // carry no shell integration, so the agent's cwd is unknowable. Only an
-            // agent with a usage adapter is polled — a config-level agent (no
-            // adapter) hosts fine but reports no usage.
-            if let Some(adapter) = registry.adapter(id) {
-                Self::spawn_usage_poller(cx, adapter.clone(), launched_at);
-                if adapter.has_realtime_events() {
-                    Self::spawn_agent_event_poller(cx, adapter.clone());
-                }
-            }
-            // 活动栏「本次改动」still needs a working dir for `git diff` (变化即刷新).
-            if let Some(cwd) = rail_cwd.clone() {
-                change_watcher = Self::spawn_change_watcher(cx, cwd);
-            }
-            // Config-declared realtime sidecar (the observation tier without a
-            // built-in adapter): a local stdio sidecar spawns now; a networked one
-            // stages a user confirmation (default-deny). The per-pane adapter owns
-            // the child (killed on clear_agent / drop); its event poller feeds the
-            // agent header. Only for launched agents — shell-promoted agents
-            // (sync_shell_agent) don't spawn sidecars.
-            if let Some(desc) = registry.get(id) {
-                match desc.sidecar_launch() {
-                    SidecarLaunch::SpawnNow => {
-                        realtime_adapter = Self::spawn_sidecar(cx, desc.clone());
-                    }
-                    SidecarLaunch::Confirm => {
-                        sidecar_confirm = Some(SidecarConfirm {
-                            descriptor: desc.clone(),
-                        });
-                    }
-                    SidecarLaunch::None => {}
-                }
-            }
-        }
-
         if std::env::var("TN_AUTOQUIT").is_ok() {
             Self::spawn_self_test(cx, terminal.clone(), writer.clone());
         }
@@ -1292,30 +985,15 @@ impl TerminalView {
             cursor_gliding: false,
             cursor_vel: (0.0, 0.0),
             scrollbar_drag: None,
-            agent,
+            rail_open: false,
             ghost_chrome: false,
-            usage: None,
-            agent_status: None,
-            agent_model: None,
-            agent_transcript_tail: None,
-            agent_permission_prompt: None,
-            agent_error: None,
-            realtime_adapter,
-            sidecar_confirm,
             rail_state: RailState::Idle,
             rail_generation: 0,
-            quota_open: false,
-            quota: None,
-            quota_gen: 0,
             rail_cwd,
-            agent_from_shell: false,
             spawn_cwd: launch.cwd.clone(),
             file_namespace: launch.file_namespace.clone(),
             ssh_cfg: actual_ssh_cfg,
-            integrate_pwsh: launch.integrate_pwsh,
-            change_watcher,
-            agent_exited,
-            preserve_scrollback_clears,
+            change_watcher: None,
             bell,
             bell_flash_at: None,
             bell_fading: false,
@@ -1324,14 +1002,6 @@ impl TerminalView {
             block_ticking: false,
             visual_bell,
             audio_bell,
-            config: config.clone(),
-            billing_mode,
-            usage_mode,
-            agent_accent,
-            agent_label,
-            agent_short,
-            agent_manages_cursor,
-            agent_caps,
             ui_accent,
             ui_fg,
             ui_muted,
@@ -1353,13 +1023,8 @@ impl TerminalView {
             ssh_hostkey_remember: true,
             ssh_conn: launch.ssh.as_ref().map(|_| SshConnState::Connecting),
             ssh_conn_method: None,
-            dup_probe: std::env::var("TN_AGENT_DUP").is_ok(),
-            dup_last_rail: false,
-            dup_last_cursor: (usize::MAX, usize::MAX),
-            dup_resized_this_frame: false,
             horizontal_scroll_offset: 0.0,
             horizontal_scrollbar_drag: None,
-            agent_surface_probe_frames: 0,
         }
     }
 
@@ -1368,11 +1033,6 @@ impl TerminalView {
         self.focus_handle.clone()
     }
 
-    /// This pane's agent (from launch intent, or detected from a typed shell
-    /// command). An open [`AgentId`] resolved through the registry.
-    pub fn agent(&self) -> Option<AgentId> {
-        self.agent.clone()
-    }
 
     /// Explicitly clear the GPUI render cache to free the massive `gpui::Div` trees
     /// and row states when this terminal tab goes into the background (inactive).
@@ -1398,19 +1058,6 @@ impl TerminalView {
             self.terminal.lock().unwrap().swap_out_async(path);
 
             cx.notify();
-        }
-    }
-
-    /// If a hosted agent has signalled its exit (via [`AGENT_EXIT_SENTINEL`]),
-    /// drop the agent identity + usage so the pane reverts to a plain shell (no
-    /// stale header; the tab relabels to the shell name). Returns whether it
-    /// just cleared, so the caller can repaint the workspace tab. Idempotent.
-    pub(super) fn clear_agent_if_exited(&mut self) -> bool {
-        if self.agent.is_some() && self.agent_exited.load(Ordering::Relaxed) {
-            self.clear_agent();
-            true
-        } else {
-            false
         }
     }
 
@@ -1568,261 +1215,26 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Drop the agent identity + everything that hangs off it (usage, activity-rail
-    /// data, the change watcher) so the pane reverts cleanly to a plain shell.
-    fn clear_agent(&mut self) {
-        self.agent = None;
-        self.agent_from_shell = false;
-        self.preserve_scrollback_clears
-            .store(false, Ordering::Relaxed);
-        self.usage = None;
-        self.agent_status = None;
-        self.agent_model = None;
-        self.agent_transcript_tail = None;
-        self.agent_permission_prompt = None;
-        self.agent_error = None;
+    fn toggle_rail(&mut self, cx: &mut Context<Self>) {
+        self.rail_open = !self.rail_open;
+        self.restart_rail(cx);
+    }
+
+    fn restart_rail(&mut self, cx: &mut Context<Self>) {
+        self.rail_generation = self.rail_generation.wrapping_add(1);
         self.rail_state = RailState::Idle;
-        self.rail_cwd = None;
-        self.quota_open = false; // close the 额度 popover (its pill is gone)
-        self.change_watcher = None; // stop watching the working tree
-        self.realtime_adapter = None; // drop sidecar → its child process is killed
-        self.sidecar_confirm = None;
-        // Reset resolved presentation back to the plain-shell defaults.
-        self.agent_accent = self.ui_accent;
-        self.agent_label = None;
-        self.agent_short = None;
-        self.agent_manages_cursor = false;
-        self.agent_caps = AgentCapabilities::default();
-    }
-
-    /// Spawn a per-pane telemetry sidecar from a descriptor's `realtime_command`
-    /// and start its event poller. Returns the owned adapter (the view keeps it so
-    /// the child dies on drop), or `None` if there's no command / the spawn failed.
-    /// Never panics — a spawn error degrades to "no telemetry" (pane construction
-    /// runs in a non-unwinding GPUI callback).
-    fn spawn_sidecar(
-        cx: &mut Context<Self>,
-        descriptor: AgentDescriptor,
-    ) -> Option<Arc<dyn AgentAdapter>> {
-        match ExternalProcessAdapter::from_descriptor(descriptor) {
-            Some(Ok(adapter)) => {
-                let arc: Arc<dyn AgentAdapter> = Arc::new(adapter);
-                Self::spawn_agent_event_poller(cx, arc.clone());
-                Some(arc)
+        self.change_watcher = None;
+        if self.rail_open {
+            if let Some(RailSource::Local { root }) = self.effective_rail_source() {
+                self.change_watcher = Self::spawn_change_watcher(cx, root);
             }
-            Some(Err(e)) => {
-                tracing::error!(error = %e, "agent sidecar spawn failed");
-                None
-            }
-            None => None,
-        }
-    }
-
-    /// Confirm a pending networked sidecar (user clicked 允许) → spawn it now.
-    fn confirm_sidecar(&mut self, cx: &mut Context<Self>) {
-        let Some(c) = self.sidecar_confirm.take() else {
-            return;
-        };
-        self.realtime_adapter = Self::spawn_sidecar(cx, c.descriptor);
-        cx.notify();
-    }
-
-    /// Deny a pending networked sidecar (user clicked 拒绝) → host without it.
-    fn deny_sidecar(&mut self, cx: &mut Context<Self>) {
-        self.sidecar_confirm = None;
-        cx.notify();
-    }
-
-    /// Reduce one [`AgentEvent`] into this pane's view state — the single funnel
-    /// for all agent telemetry/lifecycle, so producers (the usage poller, the
-    /// shell-agent sync, the exit watcher) speak `AgentEvent` instead of poking
-    /// fields directly. Keeps the UI's agent input to one stream (the Agent Host
-    /// contract) without disturbing the off-thread poll cadence.
-    pub(super) fn reduce_agent_event(&mut self, ev: AgentEvent, cx: &mut Context<Self>) {
-        match ev {
-            AgentEvent::UsageUpdated(u) => {
-                self.usage = Some(u);
-                cx.emit(UsageUpdated); // relabel tab + repaint status bar
-            }
-            AgentEvent::DiffChanged => self.refresh_changes(cx),
-            AgentEvent::SessionStarted => {
-                self.agent_status = Some(AgentStatus::Starting);
-            }
-            AgentEvent::SessionEnded => {
-                self.clear_agent();
-                cx.emit(UsageUpdated);
-            }
-            AgentEvent::StatusChanged(s) => {
-                self.agent_status = Some(s);
-            }
-            AgentEvent::CwdChanged(cwd) => {
-                self.last_cwd = Some(cwd.clone());
-                if let Some(root) = self.file_namespace.browsable_path_from_cwd(&cwd) {
-                    self.rail_cwd = Some(root.clone());
-                    if self.agent.is_some() && self.agent_caps.git_diff {
-                        self.change_watcher = Self::spawn_change_watcher(cx, root);
-                        self.refresh_changes(cx);
-                    }
-                }
-                cx.emit(CwdChanged);
-            }
-            AgentEvent::ModelChanged(model) => {
-                self.agent_model = Some(model);
-                cx.emit(UsageUpdated); // status bar/tab model text may repaint
-            }
-            AgentEvent::TranscriptAppended(text) => {
-                self.agent_transcript_tail = Some(tail_chars(&text, 180));
-            }
-            AgentEvent::PermissionRequested(prompt) => {
-                self.agent_permission_prompt = Some(prompt);
-                self.agent_status = Some(AgentStatus::Running);
-            }
-            AgentEvent::ErrorReported(err) => {
-                self.agent_error = Some(err);
-                self.agent_status = Some(AgentStatus::Error);
-            }
+            self.refresh_changes(cx);
         }
         cx.notify();
     }
 
-    /// Resolve an agent id's presentation (accent / label / own-cursor quirk) and
-    /// its starting usage-pill mode from the registry descriptor + this view's
-    /// config. Agent-agnostic — the single place the UI turns an [`AgentId`] into
-    /// display data, shared by construction and [`sync_shell_agent`]. Accent =
-    /// theme `[agents.<id>]` override → descriptor default → UI accent; pill mode
-    /// = config override → global, with `auto` resolved from the adapter's login.
-    fn resolve_agent_view(
-        id: &AgentId,
-        config: &Loaded,
-        registry: &AgentRegistry,
-        ui_accent: Rgb,
-        billing_mode: tn_config::BillingMode,
-    ) -> AgentView {
-        let desc = registry.descriptor_or_generic(id, id.as_str());
-        let accent = config
-            .theme
-            .agents
-            .accent_for(id.as_str())
-            .or(desc.accent)
-            .map(|c| Rgb::new(c.r, c.g, c.b))
-            .unwrap_or(ui_accent);
-        let override_mode = config.config.general.billing_for(id.as_str());
-        let is_sub = registry
-            .adapter(id)
-            .map(|a| a.is_subscription())
-            .unwrap_or(false);
-        let usage_mode = crate::usage_display::starting_mode(billing_mode, override_mode, is_sub);
-        AgentView {
-            accent,
-            label: SharedString::from(desc.label.clone()),
-            short: SharedString::from(desc.short.clone()),
-            manages_cursor: desc.manages_own_cursor,
-            caps: desc.capabilities,
-            usage_mode,
-        }
-    }
-
-    /// Flip the pane to / from agent state based on what's **running** in the shell
-    /// (shell-integration command line, OSC 633): typing `claude`/`codex` at a plain
-    /// prompt shows the agent header + activity rail for the duration of that command,
-    /// reverting when it finishes. Honest — the user literally ran that command (not a
-    /// fragile process-tree walk / session-freshness guess, which mislabels; see坑).
-    /// No-op for launch-intent agents (they own `agent` for the whole session).
-    /// Called from the repaint loop (cheap: one lock + a first-token check).
-    pub(super) fn sync_shell_agent(&mut self, cx: &mut Context<Self>) {
-        // First token of the currently-running command → an agent? (Match the
-        // PROGRAM, not the whole line, so `cd claude-proj` / `cat codex.md` don't trip.)
-        let registry = crate::agent_host::agent_registry(cx);
-        let running_agent = {
-            let bm = self.blocks.lock().unwrap();
-            bm.current()
-                .filter(|b| b.is_running())
-                .and_then(|b| b.command.as_deref())
-                .and_then(|cmd| {
-                    let tok = cmd.split_whitespace().next()?;
-                    registry
-                        .match_command(tok)
-                        .map(|id| (id, tok.to_string(), cmd.to_string()))
-                })
-        };
-        match (running_agent, self.agent.is_some()) {
-            // A typed agent command started in a plain (non-agent) shell.
-            (Some((id, token, command)), false) => {
-                self.agent = Some(id.clone());
-                self.agent_from_shell = true;
-                self.preserve_scrollback_clears
-                    .store(true, Ordering::Relaxed);
-                self.usage = None;
-                // Resolve this pane's presentation + starting pill mode for the
-                // now-known agent (agent-agnostic, via the registry).
-                let v = Self::resolve_agent_view(
-                    &id,
-                    &self.config,
-                    &registry,
-                    self.ui_accent,
-                    self.billing_mode,
-                );
-                self.agent_accent = v.accent;
-                self.agent_label = Some(v.label);
-                self.agent_short = Some(v.short);
-                self.agent_manages_cursor = v.manages_cursor;
-                self.agent_caps = v.caps;
-                self.usage_mode = v.usage_mode;
-                self.agent_surface_probe_frames = 4;
-                tracing::info!(
-                    target: "tn::agent_surface",
-                    agent = %id,
-                    token = %token,
-                    command = %command,
-                    git_diff_cap = self.agent_caps.git_diff,
-                    usage_cap = self.agent_caps.usage,
-                    manages_cursor = self.agent_manages_cursor,
-                    "shell command promoted to agent surface"
-                );
-                // Bind usage to the session this just-typed command starts (created
-                // ~now); the grace in resolve_pane_session absorbs detection lag.
-                // Only an agent with a usage adapter is polled.
-                if let Some(adapter) = registry.adapter(&id) {
-                    let started_at = SystemTime::now();
-                    Self::spawn_usage_poller(cx, adapter.clone(), started_at);
-                    if adapter.has_realtime_events() {
-                        Self::spawn_agent_event_poller(cx, adapter.clone());
-                    }
-                }
-                if let Some(root) = self.effective_browsable_cwd() {
-                    self.change_watcher = Self::spawn_change_watcher(cx, root.clone());
-                    self.rail_cwd = Some(root);
-                }
-                cx.emit(UsageUpdated); // relabel the tab + repaint chrome
-            }
-            // The shell-inferred agent's command finished → revert to plain shell.
-            // (Launch-intent agents have `agent_from_shell == false` → left alone;
-            // they clear via the exit sentinel instead.)
-            (None, true) if self.agent_from_shell => {
-                tracing::info!(
-                    target: "tn::agent_surface",
-                    agent = ?self.agent.as_ref(),
-                    "shell agent command finished; reverting pane to shell surface"
-                );
-                self.clear_agent();
-                cx.emit(UsageUpdated);
-            }
-            _ => {}
-        }
-    }
-
-    /// Refresh the activity-rail「本次改动」from real `git diff HEAD` in the pane's
-    /// cwd — off the UI thread, bounded. Triggered by the change watcher (变化即刷新)
-    /// and once on agent start. No-op once the agent is gone.
-    ///
-    /// ## Stale-result prevention
-    /// Each call bumps `rail_generation`; the spawned task captures the generation at
-    /// dispatch time. When the task completes (potentially out of order — a slow git
-    /// run can finish AFTER a faster run that was dispatched later), the generation
-    /// is compared: stale results are silently dropped. This guarantees the UI never
-    /// regresses to an earlier diff snapshot.
     pub(super) fn refresh_changes(&mut self, cx: &mut Context<Self>) {
-        if self.agent.is_none() {
+        if !self.rail_open {
             return;
         }
         let Some(source) = self.effective_rail_source() else {
@@ -1865,49 +1277,8 @@ impl TerminalView {
                     return;
                 }
                 v.rail_state = RailState::Ready { files, source };
-                cx.emit(UsageUpdated);
                 cx.emit(FilesChanged);
                 cx.notify(); // skeleton exits, real cards render
-            });
-        })
-        .detach();
-    }
-
-    /// Toggle the 额度 popover anchored at the usage readout. On open, kick a
-    /// background recompute of the windowed spend.
-    pub(super) fn toggle_quota(&mut self, cx: &mut Context<Self>) {
-        self.quota_open = !self.quota_open;
-        if self.quota_open {
-            self.refresh_quota(cx);
-        }
-        cx.notify();
-    }
-
-    /// Recompute the 5h/day/week windows off the UI thread (reads the last week of
-    /// Claude session logs). `quota_gen` drops a stale result if a newer refresh
-    /// landed first — same guard as `refresh_changes`.
-    fn refresh_quota(&mut self, cx: &mut Context<Self>) {
-        self.quota_gen = self.quota_gen.wrapping_add(1);
-        let gen = self.quota_gen;
-        let exec = cx.background_executor().clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let windows = exec
-                .spawn(async move {
-                    let (tx, rx) = futures::channel::oneshot::channel();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(tn_ai::usage_windows::current_windows(SystemTime::now()));
-                    });
-                    rx.await.ok()
-                })
-                .await;
-            let _ = this.update(cx, |v, cx| {
-                if v.quota_gen != gen {
-                    return;
-                }
-                if let Some(w) = windows {
-                    v.quota = Some(w);
-                    cx.notify();
-                }
             });
         })
         .detach();
@@ -1931,19 +1302,12 @@ impl TerminalView {
         }
     }
 
-    /// This pane's latest AI usage snapshot, if any has been parsed yet.
-
-    /// Update the rail directory for existing agent panes after "Open Folder".
-    /// Only affects panes that already host an agent; running agent processes
-    /// keep their original cwd (PTY constraint), so a full restart is needed
-    /// to land in the new directory -- but the rail follows the tree immediately.
     pub fn set_rail_root(&mut self, root: &std::path::Path, cx: &mut Context<Self>) {
-        if self.agent.is_none() {
+        if !self.rail_open {
             return;
         }
         self.rail_cwd = Some(root.to_path_buf());
-        self.change_watcher = Self::spawn_change_watcher(cx, root.to_path_buf());
-        self.refresh_changes(cx);
+        self.restart_rail(cx);
     }
     /// Find the index of `path` within the activity rail's file list.
     /// Used by the workspace to remember which card was clicked so ↑↓ nav
@@ -1985,10 +1349,6 @@ impl TerminalView {
         } else {
             0
         }
-    }
-
-    pub fn usage(&self) -> Option<&AiUsage> {
-        self.usage.as_ref()
     }
 
     pub fn blocks(&self) -> Arc<Mutex<BlockModel>> {
@@ -2061,23 +1421,9 @@ impl TerminalView {
             })
     }
 
-    /// A clean tab label: the agent name for an agent pane, else the shell name
-    /// (never the raw OSC title, which for pwsh is the noisy `…\powershell.exe`).
     pub fn tab_label(&self) -> String {
-        match &self.agent_short {
-            Some(s) => s.to_string(),
-            None => shell_name_of(&self.program),
-        }
+        shell_name_of(&self.program)
     }
-
-    /// This pane hosts an agent session (vs a plain shell).
-    pub fn is_agent(&self) -> bool {
-        self.agent.is_some()
-    }
-
-    /// Mark this pane as ghost-terminal hosted: the ghost window draws its own
-    /// GHOST_ head, so the plain-shell pane header is suppressed (agent header
-    /// stays — it carries the usage ring). 差异总结 4-3。
     pub fn set_ghost_chrome(&mut self, on: bool) {
         self.ghost_chrome = on;
     }
@@ -2167,8 +1513,7 @@ impl TerminalView {
 
     /// External OS file/dir drop (从文件管理器拖文件/目录进窗格). Writes the dropped
     /// path(s) into the PTY's current input line — **no Enter**, so the user reviews
-    /// and sends. Agent panes get paths relative to the agent's working dir (repo-
-    /// scoped; falls back to absolute outside it); plain shells get absolute paths.
+    /// and sends.
     /// Multiple drops join with spaces; no quoting (per spec). Wrapped in bracketed-
     /// paste markers when the program enabled DEC 2004 so it lands as input, not keys.
     fn drop_external_paths(
@@ -2180,22 +1525,14 @@ impl TerminalView {
         if self.ssh_input_blocked() || paths.is_empty() {
             return;
         }
-        // Agent → relative to its working dir (rail_cwd = the launch/Open-Folder dir);
-        // shell → absolute (base None).
-        let base = self
-            .agent
-            .is_some()
-            .then(|| self.rail_cwd.clone())
-            .flatten();
-        let text = render_dropped_paths(paths, base.as_deref());
+        let text = render_dropped_paths(paths, None);
         self.insert_input_text(&text, window, cx);
     }
 
     /// Drop a file dragged out of Tn's own explorer (left-button GPUI-native drag)
     /// into this pane's input line — no Enter. The inserted string is rendered for
     /// **this pane's namespace**: a WSL `\\wsl$\…` file becomes the Linux path a WSL
-    /// shell can open; an SSH file uses its remote path; a local file follows the
-    /// same agent-relative / shell-absolute rule as an external OS drop.
+    /// shell can open. SSH files use remote paths and local files use absolute paths.
     pub fn drop_dragged_file(
         &mut self,
         file: &crate::explorer::ExplorerFile,
@@ -2224,12 +1561,7 @@ impl TerminalView {
                         return (!linux.is_empty()).then_some(linux);
                     }
                 }
-                let base = self
-                    .agent
-                    .is_some()
-                    .then(|| self.rail_cwd.clone())
-                    .flatten();
-                let s = render_drop_path(p, base.as_deref());
+                let s = render_drop_path(p, None);
                 (!s.is_empty()).then_some(s)
             }
             // SSH file → its remote absolute path (the remote shell's own namespace).
@@ -2355,7 +1687,7 @@ impl TerminalView {
     }
 
     /// Build the Warp-style command-block bar shown at the bottom of the pane,
-    /// or `None` when a full-screen app or detected agent owns the viewport.
+    /// or `None` when a full-screen app owns the viewport.
     /// 运行中块的走表 ticker:200ms 重绘一次,让 RUN 耗时在静默长命令(无输出
     /// 不触发 reader wake)下也实时累加;块结束自行停表。
     fn ensure_block_ticker(&mut self, cx: &mut Context<Self>) {
@@ -2397,7 +1729,7 @@ impl TerminalView {
 
     fn render_block_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let alt_screen = self.terminal.lock().unwrap().input_mode().alt_screen;
-        if !should_render_block_bar(self.agent.is_some(), alt_screen) {
+        if !should_render_block_bar(alt_screen) {
             return None; // Terminal apps own the viewport, so shell chrome stays out.
         }
         let now_ms = self.session_clock.elapsed().as_millis() as u64;
@@ -2884,7 +2216,6 @@ impl TerminalView {
             };
             tracing::info!(
                 target: "tn::scroll",
-                agent = ?self.agent_short.as_deref(),
                 alt_screen = mode.alt_screen,
                 mouse_report = mode.mouse_report,
                 sgr_mouse = mode.sgr_mouse,
@@ -2946,7 +2277,6 @@ impl TerminalView {
     }
 }
 
-impl gpui::EventEmitter<UsageUpdated> for TerminalView {}
 impl gpui::EventEmitter<FilesChanged> for TerminalView {}
 impl gpui::EventEmitter<CwdChanged> for TerminalView {}
 impl gpui::EventEmitter<ProcessExited> for TerminalView {}
@@ -3091,7 +2421,6 @@ impl Render for TerminalView {
             self.focus_handle.focus(window);
             self.focused_once = true;
         }
-        self.dup_resized_this_frame = false; // 探针:每帧清零,resize 块命中时置位
 
         // Fit the grid to the pane's own content bounds (captured by the canvas
         // below on the previous frame). Skipping while unset keeps the initial
@@ -3112,73 +2441,18 @@ impl Render for TerminalView {
             // ConPTY's top-anchored repaint can't clobber pulled-up history —
             // verified zero-loss by `TN_RESIZE_EXP=topgrow`.
             if new_size != self.size {
-                let old = self.size;
-                // 探针(机制 2):长高时 resize_conpty 会 `scroll_up(min(history, delta))`
-                // 把视口顶部那么多行推进 scrollback。对内联 agent 那几行就是「活帧」,
-                // ConPTY 随后又 repaint 一遍 → 同一帧在 scrollback + 视口各留一份(重复)。
-                if self.dup_probe {
-                    let history = self.terminal.lock().unwrap().scroll_position().1;
-                    let grow = new_size.rows > old.rows;
-                    let pulled = if grow {
-                        history.min(new_size.rows - old.rows)
-                    } else {
-                        0
-                    };
-                    tracing::info!(
-                        target: "tn::agent_dup",
-                        "resize {}x{} -> {}x{} grow={} pulled_into_scrollback={} \
-                         history_before={} inline_agent={} alt_screen={}",
-                        old.cols, old.rows, new_size.cols, new_size.rows, grow, pulled, history,
-                        self.agent_manages_cursor,
-                        self.terminal.lock().unwrap().input_mode().alt_screen,
-                    );
-                }
-                self.dup_resized_this_frame = true;
                 self.size = new_size;
-                let (anchoring, alt_screen) = {
+                {
                     let mut terminal = self.terminal.lock().unwrap();
                     let alt_screen = terminal.input_mode().alt_screen;
-                    let anchoring = resize_anchoring_for_pane(self.agent.is_some(), alt_screen);
+                    let anchoring = resize_anchoring_for_pane(alt_screen);
                     terminal.resize_conpty_with_anchoring(new_size, anchoring);
-                    (anchoring, alt_screen)
-                };
-                if self.dup_probe {
-                    tracing::info!(
-                        target: "tn::agent_dup",
-                        "resize anchoring={:?} agent_active={} alt_screen={}",
-                        anchoring,
-                        self.agent.is_some(),
-                        alt_screen
-                    );
                 }
                 let _ = self
                     .pty
                     .lock()
                     .unwrap()
                     .resize(PtySize::new(new_size.rows as u16, new_size.cols as u16));
-            }
-        }
-
-        // 探针:活动栏出现/消失。shell-detected agent 现在走 overlay,所以这不应
-        // 再伴随终端正文宽度变化;若仍有 resize 日志,说明另有布局源在改 bounds。
-        if self.dup_probe {
-            let rail = self.agent.is_some() && self.agent_caps.git_diff;
-            if rail != self.dup_last_rail {
-                let layout = activity_rail_layout(
-                    self.agent.is_some(),
-                    self.agent_from_shell,
-                    self.agent_caps.git_diff,
-                );
-                tracing::info!(
-                    target: "tn::agent_dup",
-                    "rail {} layout={:?} (agent={:?} git_diff_cap={} from_shell={})",
-                    if rail { "appeared" } else { "removed" },
-                    layout,
-                    self.agent_short.as_deref(),
-                    self.agent_caps.git_diff,
-                    self.agent_from_shell,
-                );
-                self.dup_last_rail = rail;
             }
         }
 
@@ -3234,35 +2508,13 @@ impl Render for TerminalView {
             )
         };
         // ── 探针:直接捕捉「光标跳回 row 0」(bug3 现象本身) ──────────────────
-        if self.dup_probe {
-            // 启动确认:第一帧打一行,证明探针确实在跑(上次日志里啥都没有 = 没开)。
-            if self.dup_last_cursor == (usize::MAX, usize::MAX) {
-                tracing::info!(
-                    target: "tn::agent_dup",
-                    "probe ON for pane (agent={:?} git_diff_cap={})",
-                    self.agent_short.as_deref(), self.agent_caps.git_diff,
-                );
-            } else if cur_row == 0 && self.dup_last_cursor.0 > 0 {
-                // 光标从非顶部跳到了 row 0 —— 正是 bug3。把这一帧的成因证据全打出来:
-                // resize?generation 变没变(变=有新输出/restore)?滚动位置?
-                tracing::info!(
-                    target: "tn::agent_dup",
-                    "CURSOR JUMPED to row0 (was {:?} -> ({},{})) resized_this_frame={} \
-                     generation={} scroll_offset={} scroll_history={} agent={:?}",
-                    self.dup_last_cursor, cur_row, cur_col, self.dup_resized_this_frame,
-                    generation, scroll_offset, scroll_history, self.agent_short.as_deref(),
-                );
-            }
-            self.dup_last_cursor = (cur_row, cur_col);
-        }
 
         let grid_w = self.size.cols as f32 * self.cell_width;
         let avail_w = bw - 2.0 * BODY_PAD_X;
         let max_scroll_x = (grid_w - avail_w).max(0.0);
         self.horizontal_scroll_offset = self.horizontal_scroll_offset.clamp(0.0, max_scroll_x);
 
-        let force_hide_cursor = self.agent_manages_cursor;
-        if cursor_visible && !force_hide_cursor && cur_row < self.size.rows && cur_col < self.size.cols {
+        if cursor_visible && cur_row < self.size.rows && cur_col < self.size.cols {
             let cursor_left_x = cur_col as f32 * self.cell_width;
             let cursor_right_x = cursor_left_x + self.cell_width;
             if cursor_left_x < self.horizontal_scroll_offset {
@@ -3284,20 +2536,8 @@ impl Render for TerminalView {
         let ime_entity = cx.entity();
         self.ensure_block_ticker(cx); // RUN 实时耗时走表(SHEET 07-B)
         let block_bar = self.render_block_bar(cx);
-        // Pane header (agent pill / shell chip). Header click handlers update this
-        // pane at event time through a weak ref, never during render.
         let header = self.render_pane_header(cx.entity().downgrade());
-        // 窄面板自适应:正文(agent 主内容)永远优先。pane 太窄就收起活动栏,把整宽
-        // 让给正文,避免 248px rail 把正文挤到不可用 / 视觉上遮挡。门限基于上一帧测到的
-        // 稳定 pane 宽度(与 rail 是否显示无关 → 不抖动);拉宽后自动恢复并排。
-        let rail_layout = rail_layout_for_width(
-            activity_rail_layout(
-                self.agent.is_some(),
-                self.agent_from_shell,
-                self.agent_caps.git_diff,
-            ),
-            *self.pane_width.borrow(),
-        );
+        let rail_visible = show_git_rail(self.rail_open, *self.pane_width.borrow());
 
         // Cursor (positioned over the grid, which starts at the term-area origin).
         // Hidden when the app hides it (vim) or the viewport is scrolled off the row.
@@ -3311,10 +2551,6 @@ impl Render for TerminalView {
         // Focused: solid block on the "on" half of the blink; nothing on the "off"
         // half. Unfocused: a steady slim outline (no blink).
         let draw_solid = focused && self.cursor_on;
-        // Claude Code(Ink)自绘虚拟光标 + ConPTY 常丢 `\e[?25l` → 我们强制隐藏物理光标
-        // (见下 cursor_el)。既然 Claude 态根本不画光标,glide/Q弹动画毫无意义,别 spawn
-        // 那个每 16ms notify 的驱动任务(否则 Claude 每移一次光标就白拉起一轮重绘循环)。
-        let force_hide_cursor = self.agent_manages_cursor;
 
         // ── Smooth cursor glide ─────────────────────────────────────────────
         // Ease the drawn block toward the target cell instead of teleporting. Only
@@ -3336,7 +2572,6 @@ impl Render for TerminalView {
                 self.cursor_cell,
                 (cur_row, cur_col),
                 focused && small && !first,
-                force_hide_cursor,
             );
             self.cursor_cell = (cur_row, cur_col);
             if motion_kind != TerminalCursorMotionKind::Snap {
@@ -3352,7 +2587,6 @@ impl Render for TerminalView {
             self.cursor_key_intent = None;
         } else if self.cursor_key_intent == Some(TerminalCursorKeyIntent::DeleteForward)
             && focused
-            && !force_hide_cursor
         {
             self.cursor_anim_start = Some(Instant::now());
             self.cursor_motion_kind = TerminalCursorMotionKind::DeleteForward;
@@ -3421,10 +2655,7 @@ impl Render for TerminalView {
             }
             None
         });
-        // (force_hide_cursor 已在上方光标动画前算出:ConPTY 常丢 `\e[?25l`,Claude/Ink
-        // 自绘虚拟光标,这里据此剔除物理光标,避免"双光标"重影。)
         let cursor_el = (cursor_visible
-            && !force_hide_cursor
             && (draw_solid || !focused)
             && cur_row < self.size.rows
             && cur_col < self.size.cols)
@@ -3525,7 +2756,7 @@ impl Render for TerminalView {
             let top = ((scroll_history.saturating_sub(scroll_offset)) as f32 / total)
                 .clamp(0.0, 1.0 - thumb_h);
             let scrolled = scroll_offset > 0 || self.scrollbar_drag.is_some();
-            let thumb = scrollbar_thumb_style(rail_layout);
+            let thumb = scrollbar_thumb_style();
             let thumb_bg = if scrolled {
                 thumb.active_bg
             } else {
@@ -3563,7 +2794,7 @@ impl Render for TerminalView {
             let thumb_w = (avail_w / total).clamp(0.06, 1.0);
             let left = (self.horizontal_scroll_offset / total).clamp(0.0, 1.0 - thumb_w);
             let scrolled = self.horizontal_scrollbar_drag.is_some();
-            let thumb = scrollbar_thumb_style(rail_layout);
+            let thumb = scrollbar_thumb_style();
             let thumb_bg = if scrolled {
                 thumb.active_bg
             } else {
@@ -3614,7 +2845,7 @@ impl Render for TerminalView {
                 .relative()
                 .flex_1()
                 .min_h(px(0.))
-                .min_w(px(0.)) // mockup .abody .body min-width:0(agent 面板正文与活动栏同处 flex 行)
+                .min_w(px(0.)) // mockup .abody .body min-width:0
                 .overflow_hidden()
                 .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, window, cx| {
                     this.on_scroll(ev, window, cx)
@@ -3689,48 +2920,9 @@ impl Render for TerminalView {
                 .when_some(horizontal_scrollbar, |this, s| this.child(s))
                 .when_some(bell_overlay, |this, o| this.child(o));
 
-        // agent:正文 + 右侧活动栏并排(mockup .abody = .body + .arail).
-        // Launch-intent agents get a side-by-side rail from the first frame. Agents
-        // detected from a running shell command use an overlay rail so the terminal
-        // body width does not change mid-command and force a ConPTY repaint over
-        // the agent's startup screen.
-        // The activity rail is a capability slot (`git_diff`): an agent that
-        // declares it gets「本次改动」; one that doesn't hosts full-width.
-        if self.agent_surface_probe_frames > 0 {
-            let nonblank_rows = rows
-                .iter()
-                .filter(|runs| runs.iter().any(|r| !r.text.trim().is_empty()))
-                .count();
-            tracing::info!(
-                target: "tn::agent_surface",
-                frames_left = self.agent_surface_probe_frames,
-                rail_layout = ?rail_layout,
-                body_container = ?body_region_container_layout(rail_layout),
-                agent_from_shell = self.agent_from_shell,
-                agent = ?self.agent.as_ref(),
-                bounds_w = bw,
-                bounds_h = bh,
-                grid_cols = self.size.cols,
-                grid_rows = self.size.rows,
-                nonblank_rows,
-                generation,
-                scroll_offset,
-                scroll_history,
-                block_bar_visible = block_bar.is_some(),
-                "agent surface render probe"
-            );
-            self.agent_surface_probe_frames -= 1;
-        }
-        let body_region = match rail_layout {
-            ActivityRailLayout::None => term_area,
-            ActivityRailLayout::Flex => div()
-                .flex_1()
-                .min_h(px(0.))
-                .flex()
-                .flex_row() // mockup .abody
-                .child(term_area)
-                .child(self.render_activity_rail(cx)),
-            ActivityRailLayout::Overlay => div()
+        // 以浮层显示改动，避免改变终端列数。
+        let body_region = if rail_visible {
+            div()
                 .relative()
                 .flex_1()
                 .min_h(px(0.))
@@ -3747,7 +2939,9 @@ impl Render for TerminalView {
                         .bottom(px(0.))
                         .w(px(ACTIVITY_RAIL_W))
                         .child(self.render_activity_rail(cx).h_full()),
-                ),
+            )
+        } else {
+            term_area
         };
 
         // ── SSH connection cards (B1 progress / C1 error / B3 password). Only one
@@ -4374,110 +3568,6 @@ impl Render for TerminalView {
                 )
         });
 
-        // Networked telemetry sidecar awaiting confirmation (default-deny gate):
-        // shows the command + which networked runtime, with 拒绝/允许. 允许 spawns
-        // the `ExternalProcessAdapter`; 拒绝 hosts the agent without it.
-        let sidecar_card = self.sidecar_confirm.as_ref().map(|c| {
-            let cmd = c
-                .descriptor
-                .realtime_command
-                .as_ref()
-                .map(|v| v.join(" "))
-                .unwrap_or_default();
-            let agent_label = self
-                .agent_label
-                .as_ref()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "外部 Agent".to_string());
-            let allow = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.))
-                .px(px(12.))
-                .py(px(7.))
-                .rounded(px(8.))
-                .bg(cola(self.ui_accent, 0.16))
-                .text_color(col(self.ui_accent))
-                .hover(|s| s.bg(cola(self.ui_accent, 0.24)))
-                .child(crate::style::icon("check", 13., self.ui_accent))
-                .child(
-                    div()
-                        .text_size(px(crate::style::FS_CAPTION))
-                        .child(SharedString::from("允许并连接")),
-                )
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|this, _e, _w, cx| {
-                        cx.stop_propagation();
-                        this.confirm_sidecar(cx);
-                    }),
-                );
-            let deny = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.))
-                .px(px(12.))
-                .py(px(7.))
-                .rounded(px(8.))
-                .bg(gpui::rgb(crate::style::L2))
-                .text_color(col(self.ui_fg))
-                .hover(|s| s.bg(gpui::rgb(crate::style::L4)))
-                .child(crate::style::icon("close", 13., self.ui_muted))
-                .child(div().text_size(px(crate::style::FS_CAPTION)).child(SharedString::from("拒绝")))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|this, _e, _w, cx| {
-                        cx.stop_propagation();
-                        this.deny_sidecar(cx);
-                    }),
-                );
-            card_chrome(
-                div()
-                    .child(card_header(
-                        "alert",
-                        self.ui_yellow,
-                        "Agent 要联网",
-                        &agent_label,
-                    ))
-                    .child(
-                        div()
-                            .px(px(14.))
-                            .pt(px(11.))
-                            .text_size(px(12.5))
-                            .text_color(col(self.ui_fg))
-                            .child(SharedString::from(
-                                "这个 Agent 的遥测 sidecar 要联网。默认拒绝,确认后才运行。",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .mx(px(14.))
-                            .mt(px(9.))
-                            .p(px(9.))
-                            .rounded(px(crate::style::R_CARD))
-                            .bg(gpui::rgb(crate::style::L0)) // 命令凹井(同 `.fp`)
-                            .border_1()
-                            .border_color(rgba(crate::style::H0))
-                            .font_family(self.font_family.clone())
-                            .text_size(px(11.5))
-                            .text_color(col(self.ui_muted))
-                            .child(SharedString::from(cmd)),
-                    )
-                    .child(div().h(px(1.)).bg(rgba(crate::style::H1)).mt(px(12.)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(8.))
-                            .justify_end()
-                            .p(px(11.))
-                            .child(deny)
-                            .child(allow),
-                    ),
-            )
-        });
 
         div()
             .track_focus(&self.focus_handle)
@@ -4533,24 +3623,6 @@ impl Render for TerminalView {
             .when_some(ssh_error_card, |this, p| this.child(p))
             .when_some(ssh_password_card, |this, p| this.child(p))
             .when_some(ssh_hostkey_card, |this, p| this.child(p))
-            .when_some(sidecar_card, |this, p| this.child(p))
-            // 额度 popover + transparent click-catcher: a click anywhere outside the
-            // popover dismisses it (the popover itself stops propagation).
-            .when(self.quota_open, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .size_full()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|v, _e, _w, cx| {
-                                v.quota_open = false;
-                                cx.notify();
-                            }),
-                        )
-                        .child(self.render_quota_panel()),
-                )
-            })
     }
 }
 
@@ -4569,18 +3641,11 @@ mod tests {
             .expect("a profile")
     }
 
-    /// Seed registry (Claude + Codex) for launch-spec inference in tests.
-    /// The default app intentionally starts from an empty registry + config
-    /// manifests; these tests exercise the optional telemetry adapters.
-    fn reg() -> tn_agent::AgentRegistry {
-        tn_ai::builtin_registry()
-    }
-
     #[test]
     fn wsl_profile_launches_wsl_exe_with_distro() {
         let p =
             first_profile("[[profiles]]\nname = \"Ubuntu\"\nkind = \"wsl\"\ndistro = \"Ubuntu\"\n");
-        let spec = LaunchSpec::from_profile(&p, &reg()).expect("wsl profile is launchable");
+        let spec = LaunchSpec::from_profile(&p).expect("wsl profile is launchable");
         assert_eq!(spec.program, "wsl.exe");
         assert_eq!(
             spec.args,
@@ -4598,40 +3663,36 @@ mod tests {
             }
         );
         assert!(spec.integrate_pwsh); // bash integration reserves rail space
-        assert!(spec.agent.is_none());
     }
 
     #[test]
     fn wsl_profile_without_distro_runs_default() {
         let p = first_profile("[[profiles]]\nname = \"WSL\"\nkind = \"wsl\"\n");
-        let spec = LaunchSpec::from_profile(&p, &reg()).expect("wsl profile is launchable");
+        let spec = LaunchSpec::from_profile(&p).expect("wsl profile is launchable");
         assert_eq!(spec.program, "wsl.exe");
         assert_eq!(spec.args, vec!["--cd".to_string(), "~".to_string()]);
     }
 
     // ── Launch-path coverage ────────────────────────────────────────────────
-    // The SSH / native-pwsh / hosted-agent paths were previously untested; these
-    // pin each one so the per-kind refactor (and future edits) stay honest.
 
     #[test]
     fn ssh_profile_builds_config_and_label() {
         let p = first_profile(
             "[[profiles]]\nname=\"box\"\nkind=\"ssh\"\nhost=\"example.com\"\nuser=\"alice\"\n",
         );
-        let spec = LaunchSpec::from_profile(&p, &reg()).expect("ssh profile is launchable");
+        let spec = LaunchSpec::from_profile(&p).expect("ssh profile is launchable");
         let cfg = spec.ssh.expect("ssh config present");
         assert_eq!(cfg.host, "example.com");
         assert_eq!(cfg.user, "alice");
         assert_eq!(spec.program, "alice@example.com"); // the pane label
         assert!(!spec.integrate_pwsh);
-        assert!(spec.agent.is_none());
     }
 
     #[test]
     fn ssh_profile_without_host_is_none() {
         let p = first_profile("[[profiles]]\nname=\"box\"\nkind=\"ssh\"\nuser=\"alice\"\n");
         assert!(
-            LaunchSpec::from_profile(&p, &reg()).is_none(),
+            LaunchSpec::from_profile(&p).is_none(),
             "no host -> not launchable"
         );
     }
@@ -4639,193 +3700,11 @@ mod tests {
     #[test]
     fn native_pwsh_runs_directly_with_integration() {
         let p = first_profile("[[profiles]]\nname=\"PS\"\ncommand=\"powershell.exe\"\n");
-        let spec = LaunchSpec::from_profile(&p, &reg()).expect("pwsh is launchable");
+        let spec = LaunchSpec::from_profile(&p).expect("pwsh is launchable");
         assert_eq!(spec.program, "powershell.exe");
         assert!(spec.integrate_pwsh, "native pwsh gets OSC 133 integration");
         assert_eq!(spec.args, vec!["-NoLogo".to_string()]); // empty args defaulted
         assert!(spec.ssh.is_none());
-        assert!(spec.agent.is_none());
-    }
-
-    #[test]
-    fn launch_runtime_reflects_backend() {
-        use tn_agent::AgentRuntimeKind;
-        // LocalPty for a plain/native pwsh; WslPty for a WSL namespace; SshPty when
-        // an SSH backend is present. Runtime is derived, distinct from FileNamespace.
-        assert_eq!(LaunchSpec::pwsh().runtime(), AgentRuntimeKind::LocalPty);
-        let wsl = LaunchSpec::from_profile(
-            &first_profile("[[profiles]]\nname=\"U\"\nkind=\"wsl\"\ndistro=\"Ubuntu\"\n"),
-            &reg(),
-        )
-        .unwrap();
-        assert_eq!(wsl.runtime(), AgentRuntimeKind::WslPty);
-        let ssh = LaunchSpec::from_profile(
-            &first_profile("[[profiles]]\nname=\"b\"\nkind=\"ssh\"\nhost=\"h\"\nuser=\"u\"\n"),
-            &reg(),
-        )
-        .unwrap();
-        assert_eq!(ssh.runtime(), AgentRuntimeKind::SshPty);
-    }
-
-    #[test]
-    fn agent_command_is_hosted_in_pwsh_with_noexit() {
-        let p = first_profile("[[profiles]]\nname=\"Claude\"\ncommand=\"claude\"\n");
-        let spec = LaunchSpec::from_profile(&p, &reg()).expect("claude is launchable");
-        assert_eq!(spec.program, "powershell.exe", "hosted inside pwsh");
-        assert!(!spec.integrate_pwsh);
-        assert_eq!(
-            spec.agent,
-            Some(AgentId::new("claude")),
-            "agent inferred from command"
-        );
-        assert!(
-            spec.args.contains(&"-NoExit".to_string()),
-            "persistent keeps -NoExit"
-        );
-        assert!(
-            spec.args.iter().any(|a| a.contains("& 'claude'")),
-            "command hosted via call operator, got {:?}",
-            spec.args
-        );
-        // A persistent agent appends the exit sentinel so the view can drop the
-        // header once the agent exits (the -NoExit pwsh runs it).
-        assert!(
-            spec.args.iter().any(|a| a.contains(AGENT_EXIT_SENTINEL)),
-            "persistent agent emits the exit sentinel, got {:?}",
-            spec.args
-        );
-    }
-
-    #[test]
-    fn builtin_agents_launch_without_inline_defaults() {
-        // Built-in Claude/Codex run as their native full-screen TUIs: no
-        // inline-mode env/args are injected. (History is owned by Tn's transcript
-        // surface, sourced from the session log — not terminal scrollback, which
-        // these agents never fully populate.)
-        let claude = first_profile("[[profiles]]\nname=\"Claude\"\ncommand=\"claude\"\n");
-        let claude_spec = LaunchSpec::from_profile(&claude, &reg()).expect("claude is launchable");
-        assert!(
-            !claude_spec
-                .env
-                .iter()
-                .any(|(k, _)| k == "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN"),
-            "Claude must not be forced into inline mode, got {:?}",
-            claude_spec.env
-        );
-
-        let codex = first_profile(
-            "[[profiles]]\nname=\"Codex\"\ncommand=\"codex\"\nargs=[\"resume\", \"--last\"]\n",
-        );
-        let codex_spec = LaunchSpec::from_profile(&codex, &reg()).expect("codex is launchable");
-        let invoke = codex_spec
-            .args
-            .iter()
-            .find(|a| a.contains("& 'codex'"))
-            .expect("hosted command");
-        assert!(
-            !invoke.contains("--no-alt-screen"),
-            "Codex must not be forced into inline mode, got {invoke:?}"
-        );
-        // Profile args are still passed through untouched.
-        assert!(invoke.contains("& 'codex' 'resume' '--last'"), "got {invoke:?}");
-    }
-
-    #[test]
-    fn config_backed_builtin_agents_have_no_inline_defaults() {
-        let cfg = tn_config::Config::from_toml_str(
-            "[[agents]]\n\
-             id=\"claude\"\n\
-             aliases=[\"claude\"]\n\
-             manages_own_cursor=true\n\
-             \n\
-             [[agents]]\n\
-             id=\"codex\"\n\
-             aliases=[\"codex\"]\n\
-             \n\
-             [[profiles]]\n\
-             name=\"Claude\"\n\
-             kind=\"agent\"\n\
-             agent=\"claude\"\n\
-             command=\"claude\"\n\
-             \n\
-             [[profiles]]\n\
-             name=\"Codex\"\n\
-             kind=\"agent\"\n\
-             agent=\"codex\"\n\
-             command=\"codex\"\n",
-        )
-        .expect("config parses");
-        let mut reg = tn_agent::AgentRegistry::new();
-        for manifest in &cfg.agents {
-            match tn_ai::builtin_adapter_for_manifest(manifest) {
-                Some(adapter) => reg.register(adapter),
-                None => reg.register_manifest(manifest),
-            }
-        }
-
-        let claude = LaunchSpec::from_profile(&cfg.profiles[0], &reg).expect("claude launchable");
-        assert!(!claude
-            .env
-            .iter()
-            .any(|(k, _)| k == "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN"));
-
-        let codex = LaunchSpec::from_profile(&cfg.profiles[1], &reg).expect("codex launchable");
-        let invoke = codex
-            .args
-            .iter()
-            .find(|a| a.contains("& 'codex'"))
-            .expect("hosted command");
-        assert!(
-            !invoke.contains("--no-alt-screen"),
-            "config-backed Codex must not inherit an inline arg, got {invoke:?}"
-        );
-    }
-
-    #[test]
-    fn ephemeral_hosted_agent_omits_noexit_and_sentinel() {
-        let p = first_profile("[[profiles]]\nname=\"Codex\"\ncommand=\"codex\"\n");
-        let spec = LaunchSpec::from_profile_ephemeral(&p, &reg()).expect("codex is launchable");
-        assert_eq!(spec.agent, Some(AgentId::new("codex")));
-        assert!(
-            !spec.args.contains(&"-NoExit".to_string()),
-            "ephemeral drops -NoExit"
-        );
-        assert!(spec.args.iter().any(|a| a.contains("& 'codex'")));
-        // No sentinel: the ephemeral pane exits pwsh outright (ProcessExited),
-        // so it needn't (and shouldn't) emit the title marker.
-        assert!(
-            !spec.args.iter().any(|a| a.contains(AGENT_EXIT_SENTINEL)),
-            "ephemeral agent must not append the sentinel, got {:?}",
-            spec.args
-        );
-    }
-
-    #[test]
-    fn non_pty_only_agent_is_not_launched_by_pty_launcher() {
-        let cfg = tn_config::Config::from_toml_str(
-            "[[agents]]\n\
-             id=\"bridge\"\n\
-             aliases=[\"bridge\"]\n\
-             runtime_support=[\"structured\", \"http\"]\n\
-             allow_network=true\n\
-             \n\
-             [[profiles]]\n\
-             name=\"Bridge\"\n\
-             kind=\"agent\"\n\
-             command=\"bridge\"\n\
-             agent=\"bridge\"\n",
-        )
-        .expect("config parses");
-        let mut reg = tn_agent::AgentRegistry::new();
-        for manifest in &cfg.agents {
-            reg.register_manifest(manifest);
-        }
-        let profile = cfg.profiles.first().expect("profile");
-
-        assert!(
-            LaunchSpec::from_profile(profile, &reg).is_none(),
-            "the current launcher only produces PTY runtimes; structured/http agents need a dedicated runtime confirmation path"
-        );
     }
 
     #[test]
@@ -5002,7 +3881,6 @@ mod tests {
                 prev,
                 (4, 9),
                 true,
-                false,
             ),
             TerminalCursorMotionKind::BackspaceEcho
         );
@@ -5012,7 +3890,6 @@ mod tests {
                 prev,
                 prev,
                 true,
-                false,
             ),
             TerminalCursorMotionKind::DeleteForward
         );
@@ -5022,7 +3899,6 @@ mod tests {
                 prev,
                 (4, 11),
                 true,
-                false,
             ),
             TerminalCursorMotionKind::InsertEcho
         );
@@ -5032,7 +3908,6 @@ mod tests {
                 prev,
                 (5, 0),
                 true,
-                false,
             ),
             TerminalCursorMotionKind::Snap
         );
@@ -5042,17 +3917,6 @@ mod tests {
                 prev,
                 (4, 9),
                 false,
-                false,
-            ),
-            TerminalCursorMotionKind::Snap
-        );
-        assert_eq!(
-            classify_terminal_cursor_motion(
-                Some(TerminalCursorKeyIntent::Backspace),
-                prev,
-                (4, 9),
-                true,
-                true,
             ),
             TerminalCursorMotionKind::Snap
         );
@@ -5110,26 +3974,21 @@ mod tests {
     }
 
     #[test]
-    fn agent_and_alt_screen_resize_uses_bottom_anchoring() {
+    fn alt_screen_resize_uses_bottom_anchoring() {
         assert_eq!(
-            resize_anchoring_for_pane(false, false),
+            resize_anchoring_for_pane(false),
             tn_core::ResizeAnchoring::Top,
             "plain shells keep the ConPTY history-preserving top anchor"
         );
         assert_eq!(
-            resize_anchoring_for_pane(true, false),
-            tn_core::ResizeAnchoring::Bottom,
-            "agent/TUI-like panes must not push their live screen into scrollback on resize"
-        );
-        assert_eq!(
-            resize_anchoring_for_pane(false, true),
+            resize_anchoring_for_pane(true),
             tn_core::ResizeAnchoring::Bottom,
             "alternate-screen programs own their viewport and should resize bottom-anchored"
         );
     }
 
     #[test]
-    fn agent_main_screen_scroll_wheel_uses_scrollback_alt_screen_drives_app() {
+    fn main_screen_scroll_wheel_uses_scrollback_alt_screen_drives_app() {
         assert_eq!(
             scroll_wheel_route(tn_core::InputMode::default()),
             ScrollWheelRoute::Scrollback,
@@ -5186,80 +4045,26 @@ mod tests {
     }
 
     #[test]
-    fn agent_panes_hide_shell_block_bar_even_without_alt_screen() {
+    fn alt_screen_hides_shell_block_bar() {
         assert!(
-            should_render_block_bar(false, false),
+            should_render_block_bar(false),
             "plain main-screen shells show command block chrome"
         );
         assert!(
-            !should_render_block_bar(false, true),
+            !should_render_block_bar(true),
             "alternate-screen programs own the whole viewport"
         );
-        assert!(
-            !should_render_block_bar(true, false),
-            "agent panes own the whole viewport even when their TUI stays on the main screen"
-        );
-        assert!(
-            !should_render_block_bar(true, true),
-            "agent alternate-screen panes also hide shell block chrome"
-        );
     }
 
     #[test]
-    fn shell_detected_agents_overlay_the_rail_without_resizing_terminal_body() {
-        assert_eq!(
-            activity_rail_layout(false, false, true),
-            ActivityRailLayout::None,
-            "plain shells do not show an activity rail"
-        );
-        assert_eq!(
-            activity_rail_layout(true, false, true),
-            ActivityRailLayout::Flex,
-            "launch-intent agents start with a side-by-side rail"
-        );
-        assert_eq!(
-            activity_rail_layout(true, true, true),
-            ActivityRailLayout::Overlay,
-            "shell-detected agents must not change terminal width mid-command"
-        );
-        assert_eq!(
-            activity_rail_layout(true, true, false),
-            ActivityRailLayout::None,
-            "agents without the git-diff slot do not need the activity rail"
-        );
-        assert_eq!(
-            body_region_container_layout(ActivityRailLayout::Overlay),
-            BodyRegionContainerLayout::OverlayFlexColumn,
-            "overlay rail must still host the terminal body in a flex column so flex_1 does not collapse"
-        );
-        assert_eq!(
-            body_region_container_layout(ActivityRailLayout::Flex),
-            BodyRegionContainerLayout::FlexRow,
-            "launch-intent agents keep the side-by-side body/rail flex row"
-        );
+    fn git_rail_is_opt_in_and_collapses_on_narrow_panes() {
+        assert!(!show_git_rail(false, 900.));
+        assert!(!show_git_rail(true, RAIL_MIN_PANE_W - 1.));
+        assert!(show_git_rail(true, RAIL_MIN_PANE_W));
     }
 
     #[test]
-    fn rail_collapses_on_narrow_pane_and_restores() {
-        use ActivityRailLayout::*;
-        // Wide enough → keep whatever the base layout decided (并排 / overlay).
-        assert_eq!(rail_layout_for_width(Flex, RAIL_MIN_PANE_W + 1.0), Flex);
-        assert_eq!(
-            rail_layout_for_width(Overlay, RAIL_MIN_PANE_W + 1.0),
-            Overlay
-        );
-        // Too narrow → drop the rail so the agent body keeps the full pane width.
-        assert_eq!(rail_layout_for_width(Flex, RAIL_MIN_PANE_W - 1.0), None);
-        assert_eq!(rail_layout_for_width(Overlay, RAIL_MIN_PANE_W - 1.0), None);
-        // Already railless stays railless regardless of width.
-        assert_eq!(rail_layout_for_width(None, 10.0), None);
-        // Unmeasured first frame (f32::MAX default) keeps the rail — no flash.
-        assert_eq!(rail_layout_for_width(Flex, f32::MAX), Flex);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn dropped_path_is_relative_under_agent_cwd_else_absolute() {
+    fn dropped_path_is_relative_under_base_else_absolute() {
         let base = Path::new(r"D:\coder\Tn");
         // Inside the repo → relative, original casing + separators kept.
         assert_eq!(

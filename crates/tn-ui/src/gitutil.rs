@@ -1,7 +1,7 @@
 //! Shared, **bounded** git helpers: run git off the UI thread with a hard timeout
 //! and no console flash, so a slow / `.git`-locked / AV-scanned git can never
 //! freeze the window (踩过的坑: synchronous git on the UI thread froze the app).
-//! Used by Quick Look (file diff) and the agent pane's activity rail (本次改动).
+//! Used by Quick Look (file diff) and the terminal pane's activity rail (本次改动).
 //!
 //! Everything here is pure or a thin subprocess wrapper — the parsers are headless
 //! unit-tested; the capture is `#[cfg(windows)]`-aware (`CREATE_NO_WINDOW`).
@@ -43,7 +43,7 @@ pub(crate) fn capture_bounded(root: &Path, args: &[&str], timeout: Duration) -> 
 /// Working-tree change-watcher noise filter: paths under these dirs don't affect a
 /// `git diff` / `git status` (or churn constantly — `.git` ticks on every git op,
 /// including our own), so a change there must not trigger a refresh. Shared by the
-/// agent rail watcher (terminal_view/io.rs) and the explorer tree watcher (explorer.rs)
+/// Git rail watcher (terminal_view/io.rs) and the explorer tree watcher (explorer.rs)
 /// so the two stay in sync (审查⑨: was copy-pasted in both).
 ///
 /// **Exception — `.git` ref state.** Most of `.git` is noise, but HEAD-moving ops
@@ -73,9 +73,9 @@ pub(crate) fn is_noise_path(p: &Path) -> bool {
 }
 
 /// Whether `root` lives inside a git work tree (`git rev-parse --is-inside-work-tree`).
-/// **Bounded** — blocking, **call off the UI thread**. Used to gate the agent rail's
+/// **Bounded** — blocking, **call off the UI thread**. Used to gate the Git rail's
 /// recursive change-watcher: watching a non-repo directory (e.g. the user's home dir
-/// when an agent runs in `~`) churns endlessly on AppData/cache writes for a `git diff`
+/// when a shell runs in `~`) churns endlessly on AppData/cache writes for a `git diff`
 /// that is always empty — the cause of the periodic file-tree flicker. Returns `false`
 /// on timeout / spawn failure (no repo → don't watch).
 pub(crate) fn is_inside_repo(root: &Path) -> bool {

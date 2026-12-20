@@ -890,12 +890,12 @@ pub enum QuickLookEvent {
     CloseConfirmed,
     /// User confirmed app quit while a dirty Quick Look document was open.
     QuitConfirmed,
-    /// `Ctrl+S` wrote this file to disk — the workspace refreshes any agent pane's
+    /// `Ctrl+S` wrote this file to disk — the workspace refreshes any terminal pane's
     /// activity rail (本次改动) **synchronously**, instead of waiting on the file
     /// watcher (which can miss the edit: file outside the watched cwd, debounce, etc.).
     FileSaved(std::path::PathBuf),
     /// A remote per-hunk accept/reject (`git apply`) changed the remote working
-    /// tree → refresh every agent pane's「本次改动」(remote panes recompute via
+    /// tree → refresh every terminal pane's「本次改动」(remote panes recompute via
     /// `changes_for_remote`; the file watcher can't see remote FS edits).
     RemoteChangesDirty,
 }
@@ -2617,7 +2617,7 @@ impl QuickLook {
         }
     }
 
-    /// Open `path` straight on the Diff tab — the agent activity-rail card click
+    /// Open `path` straight on the Diff tab — the Git activity-rail card click
     /// ("点卡片 = 速览全 diff") lands here.
     pub fn open_diff(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.request_leave(PendingLeave::LocalOpenDiff(path.clone()), cx)
@@ -2743,7 +2743,7 @@ impl QuickLook {
     }
 
     /// Accept (`--cached`) or reject (`--reverse`) a single remote hunk via
-    /// `git apply` over SSH, then refresh the diff + agent rails. Only valid on a
+    /// `git apply` over SSH, then refresh the diff + Git rails. Only valid on a
     /// remote Diff tab (`remote_diff_file` set). The patch is rebuilt from a
     /// **freshly fetched** diff so it always applies against the current tree (the
     /// rendered `DiffLine`s have lost the raw hunk body needed for a patch).
@@ -3845,7 +3845,7 @@ impl QuickLook {
                 if self.tab == Tab::Diff {
                     self.ensure_diff(cx);
                 }
-                // Tell the workspace so it refreshes any agent pane's「本次改动」rail
+                // Tell the workspace so it refreshes any terminal pane's「本次改动」rail
                 // now — don't rely on the file watcher (debounce / cwd coverage gaps).
                 cx.emit(QuickLookEvent::FileSaved(path.clone()));
                 if self.pending_leave.is_some() {

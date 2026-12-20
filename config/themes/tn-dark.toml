@@ -7,7 +7,7 @@
 name = "Tn Dark"
 appearance = "dark"          # dark | light(用于跟随系统切换)
 
-# 16 色 ANSI 调色板(与磷光语义色同源:err/ok/warn/info/claude紫/磷光青)
+# 16 色 ANSI 调色板(与磷光语义色同源:err/ok/warn/info/紫/磷光青)
 [ansi]
 black          = "#1A2030"
 red            = "#E8707E"
@@ -59,8 +59,3 @@ palette_selected = "#232C42"   # L4 顶面 crest:浮层内选中
 backdrop = "solid"             # mica | acrylic | solid
 opacity  = 1.0
 corner   = "round"            # 圆角
-
-# AI agent 身份色(tab 身份棒 / 头像 / 用量环;不污染正文)
-[agents]
-claude = "#C9A8FF"             # 磷光紫
-codex  = "#6FB3E8"             # 磷光蓝

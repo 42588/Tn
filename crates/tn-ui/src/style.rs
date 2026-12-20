@@ -71,7 +71,6 @@ pub(crate) const R_CHIP: f32 = 3.0; // 芯片 / kbd / 树行
 pub(crate) const TITLEBAR_H: f32 = 42.0;
 pub(crate) const STATUSBAR_H: f32 = 26.0;
 pub(crate) const PLATE_HEAD_H: f32 = 34.0;
-pub(crate) const AGENT_HEAD_H: f32 = 38.0;
 pub(crate) const SEAM: f32 = 2.0; // 平铺接缝:露出 L0 底盘
 
 // ── 磷光字体系统(全部打包进 exe,见 lib.rs add_fonts) ─────────────────────
@@ -268,24 +267,6 @@ pub(crate) fn btn_primary(label: impl Into<gpui::SharedString>) -> Div {
         .text_size(px(FS_CAPTION))
         .font_weight(gpui::FontWeight(600.))
         .text_color(rgb(PH_INK))
-        .child(label.into())
-}
-
-/// 危险按钮(`.btn.danger`):err-soft 底 + err 字。
-pub(crate) fn btn_danger(label: impl Into<gpui::SharedString>) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .px(px(14.))
-        .py(px(5.))
-        .rounded(px(R_CARD))
-        .border_1()
-        .border_color(rgba(0xE8707E59)) // err ·35
-        .bg(rgba(ERR_SOFT))
-        .text_size(px(FS_CAPTION))
-        .text_color(rgb(ERR))
         .child(label.into())
 }
 

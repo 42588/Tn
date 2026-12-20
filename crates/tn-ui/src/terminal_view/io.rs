@@ -1,7 +1,7 @@
 //! A pane's off-thread workers, split out of `mod.rs` to keep
 //! the view's render core readable: the PTY reader thread, the foreground
 //! repaint pump, the cursor-blink loop, the child-exit watcher, the headless
-//! self-test, and the AI-usage poller.
+//! self-test, and Git watcher.
 //!
 //! These are `impl super::TerminalView` methods so they can reach the view's
 //! private state via `WeakEntity::update` (a child module sees the parent's
@@ -12,30 +12,21 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use futures::channel::mpsc;
 use futures::future::{select, Either};
 use futures::StreamExt;
 use gpui::{AsyncApp, Context, WeakEntity};
-use tn_agent::AgentRegistry;
 use tn_blocks::BlockModel;
-use tn_core::{ScrollbackClearFilter, TermEvent, Terminal};
+use tn_core::{TermEvent, Terminal};
 use tn_pty::PtyBackend;
-use tn_shell::{BlockEvent, ShellParser};
+use tn_shell::ShellParser;
 
 use super::{
     launch::FileNamespace, CwdChanged, FilesChanged, ProcessExited, SharedWriter, TerminalView,
-    UsageUpdated, BELL_FLASH_MS, CURSOR_BLINK_MS, RAIL_WATCH_DEBOUNCE_MS,
+    BELL_FLASH_MS, CURSOR_BLINK_MS, RAIL_WATCH_DEBOUNCE_MS,
 };
-
-fn command_line_runs_agent(command: &str, registry: &AgentRegistry) -> bool {
-    command
-        .split_whitespace()
-        .next()
-        .and_then(|token| registry.match_command(token))
-        .is_some()
-}
 
 impl TerminalView {
     /// Reader thread: PTY bytes -> engine; route engine `PtyWrite` replies back;
@@ -48,26 +39,20 @@ impl TerminalView {
         wake_tx: mpsc::UnboundedSender<()>,
         title: Arc<Mutex<Option<String>>>,
         blocks: Arc<Mutex<BlockModel>>,
-        agent_exited: Arc<AtomicBool>,
         bell: Arc<AtomicBool>,
         cmd_done: Arc<AtomicBool>,
-        preserve_scrollback_clears: Arc<AtomicBool>,
-        agent_registry: AgentRegistry,
     ) {
         thread::spawn(move || {
             // Shell-integration bypass parser + a session clock. The parser is
             // stateful (a sequence can split across reads), so it lives here.
             let mut shell = ShellParser::new();
-            let mut scrollback_clear_filter = ScrollbackClearFilter::new();
             let start = Instant::now();
             // 16 KiB: balances throughput with lock-hold latency. Larger buffers
             // would hold the terminal lock longer during `advance()` and block the
             // UI thread on keystrokes (input stutter). Heap-boxed to keep the
             // thread stack small.
             let mut buf = vec![0u8; 16384];
-            let mut terminal_bytes = Vec::new();
             let mut replies = Vec::new();
-            let mut reader_agent_command = false;
             // 宠物 Running 守卫:记录本会话欠下的 OutputStart,reader 退出
             // (EOF/中断/面板关闭)时还清 —— 否则全局 RUN_COUNT 泄漏,宠物在
             // NO SESSION 下仍 RUNNING(二轮差异总结 §8 状态泄漏)。
@@ -82,36 +67,7 @@ impl TerminalView {
                         // Mark PTY activity for the idle-aware mimalloc GC (tn-app): any
                         // output ⇒ not idle ⇒ don't run a forced collect now (优化①).
                         crate::note_pty_activity();
-                        // The bypass parser is independent of the terminal lock;
-                        // run it first so we know whether this batch produced any
                         let events = shell.advance(&buf[..n]);
-                        for ev in &events {
-                            match ev {
-                                BlockEvent::CommandLine(cmd)
-                                    if command_line_runs_agent(cmd, &agent_registry) =>
-                                {
-                                    reader_agent_command = true;
-                                    preserve_scrollback_clears.store(true, Ordering::Relaxed);
-                                }
-                                BlockEvent::CommandFinished { .. } if reader_agent_command => {
-                                    reader_agent_command = false;
-                                    preserve_scrollback_clears.store(false, Ordering::Relaxed);
-                                }
-                                _ => {}
-                            }
-                        }
-                        let input = if preserve_scrollback_clears.load(Ordering::Relaxed) {
-                            terminal_bytes = scrollback_clear_filter.advance(&buf[..n]);
-                            terminal_bytes.as_slice()
-                        } else {
-                            terminal_bytes = scrollback_clear_filter.reset();
-                            if terminal_bytes.is_empty() {
-                                &buf[..n]
-                            } else {
-                                terminal_bytes.extend_from_slice(&buf[..n]);
-                                terminal_bytes.as_slice()
-                            }
-                        };
                         if replies.capacity() > 1024 {
                             replies.shrink_to_fit();
                         }
@@ -125,16 +81,10 @@ impl TerminalView {
                         let processed = {
                             let mut t = terminal.lock().unwrap();
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                t.advance(input);
+                                t.advance(&buf[..n]);
                                 for e in t.drain_events() {
                                     match e {
                                         TermEvent::PtyWrite(s) => replies.push(s),
-                                        // A hosted agent emits this sentinel title
-                                        // once it exits → flag it instead of
-                                        // showing it as the window title.
-                                        TermEvent::Title(s) if s == super::AGENT_EXIT_SENTINEL => {
-                                            agent_exited.store(true, Ordering::Relaxed);
-                                        }
                                         TermEvent::Title(s) => *title.lock().unwrap() = Some(s),
                                         TermEvent::ResetTitle => *title.lock().unwrap() = None,
                                         // BEL (\x07): flag it; the foreground turns
@@ -252,21 +202,16 @@ impl TerminalView {
                         for ev in events {
                             view.handle_pty_event(ev, cx);
                         }
-                        // A hosted agent that just exited reverts the pane to a
-                        // plain shell; emit so the workspace relabels the tab.
-                        if view.clear_agent_if_exited() {
-                            cx.emit(UsageUpdated);
-                        }
-                        // Typed `claude`/`codex` at a plain-shell prompt → flip to
-                        // agent state (and back when it finishes) via shell integration.
-                        view.sync_shell_agent(cx);
                         // BEL on this batch → start the flash / beep.
                         view.handle_bell_if_rung(cx);
 
                         // Check if the current working directory has changed and emit CwdChanged
                         let current_cwd = view.cwd();
                         if current_cwd != view.last_cwd {
-                            view.last_cwd = current_cwd;
+                        view.last_cwd = current_cwd;
+                        if view.rail_open {
+                            view.restart_rail(cx);
+                        }
                             cx.emit(CwdChanged);
                         }
 
@@ -276,8 +221,8 @@ impl TerminalView {
                         if cmd_done.swap(false, Ordering::Relaxed)
                             && view.file_namespace == FileNamespace::Ssh
                         {
-                            if view.agent.is_some() {
-                                // Agent pane: refresh rail + emit FilesChanged
+                            if view.rail_open {
+                                // Git panel open: refresh rail + emit FilesChanged
                                 view.refresh_changes(cx);
                             } else {
                                 // Shell pane: trigger explorer git-status rebuild
@@ -512,177 +457,9 @@ impl TerminalView {
         .detach();
     }
 
-    /// Poll this pane's agent usage off the main thread. Binds to the session
-    /// **this pane activated** — created fresh OR **resumed** from an old file —
-    /// by watching for one that goes stale→fresh after `launched_at`, ignoring a
-    /// session already active at launch (a concurrent dev Claude editing this very
-    /// repo); see [`tn_ai::resolve_session_for_pane`]. Once found it's **pinned**,
-    /// so a later session can't hijack the readout. Re-parses only when the pinned
-    /// file's mtime changes (idle agent = one cheap `stat`, idle-zero-wakeup).
-    /// Until the agent writes nothing is shown — honest, not a guess. Emits
-    /// [`UsageUpdated`] on change so the workspace status bar repaints.
-    pub(super) fn spawn_usage_poller(
-        cx: &mut Context<Self>,
-        adapter: std::sync::Arc<dyn tn_agent::AgentAdapter>,
-        launched_at: SystemTime,
-    ) {
-        let exec = cx.background_executor().clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            // Baseline mtimes at launch: any session already fresh now is a
-            // concurrent (someone else's) one; ours flips stale→fresh later.
-            let adapter_b = adapter.clone();
-            let baseline = std::sync::Arc::new(
-                exec.spawn(async move {
-                    let (tx, rx) = futures::channel::oneshot::channel();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(tn_ai::adapter_session_mtimes(&*adapter_b));
-                    });
-                    rx.await.unwrap_or_default()
-                })
-                .await,
-            );
-            let mut pinned: Option<PathBuf> = None; // this pane's session, once found
-            let mut last_mtime: Option<SystemTime> = None;
-            let mut file_offset = 0u64;
-            let mut current_usage: Option<tn_ai::AiUsage> = None;
-            loop {
-                // Stop once the agent identity is gone (it exited → pane is now a
-                // plain shell) or the view dropped — no point polling a dead agent.
-                if this.update(cx, |v, _| v.agent().is_none()).unwrap_or(true) {
-                    break;
-                }
-                let pinned2 = pinned.clone();
-                let prev = last_mtime;
-                let baseline2 = baseline.clone();
-                let prev_offset = file_offset;
-                let prev_usage_clone = current_usage.clone();
-                let adapter_i = adapter.clone();
-                let res = exec
-                    .spawn(async move {
-                        let (tx, rx) = futures::channel::oneshot::channel();
-                        std::thread::spawn(move || {
-                            let result = (|| {
-                                // Lock onto this pane's session once; afterward just follow
-                                // that exact file (a later session can't steal it).
-                                let path = match pinned2 {
-                                    Some(p) => p,
-                                    None => {
-                                        tn_ai::resolve_pane_session(
-                                            &*adapter_i,
-                                            launched_at,
-                                            &baseline2,
-                                        )?
-                                        .path
-                                    }
-                                };
-                                let mtime = std::fs::metadata(&path).ok()?.modified().ok()?;
-                                if prev == Some(mtime) {
-                                    return Some((path, mtime, None, prev_offset));
-                                    // pinned, unchanged
-                                }
-                                let mut f = std::fs::File::open(&path).ok()?;
-                                let len = f.metadata().ok()?.len();
-                                use std::io::{Read, Seek, SeekFrom};
-                                let (next_offset, usage) = if prev_offset > 0
-                                    && prev_offset <= len
-                                    && prev_usage_clone.is_some()
-                                {
-                                    f.seek(SeekFrom::Start(prev_offset)).ok()?;
-                                    let mut delta = String::new();
-                                    f.read_to_string(&mut delta).ok()?;
-                                    let valid_bytes = delta.rfind('\n').map(|i| i + 1).unwrap_or(0);
-                                    let valid_delta = &delta[..valid_bytes];
-                                    let new_offset = prev_offset + valid_bytes as u64;
-                                    let new_usage = if valid_bytes > 0 {
-                                        adapter_i
-                                            .update_usage(valid_delta, prev_usage_clone.unwrap())
-                                    } else {
-                                        prev_usage_clone.unwrap()
-                                    };
-                                    (new_offset, new_usage)
-                                } else {
-                                    let mut text = String::new();
-                                    f.read_to_string(&mut text).ok()?;
-                                    let valid_bytes = text.rfind('\n').map(|i| i + 1).unwrap_or(0);
-                                    let valid_text = &text[..valid_bytes];
-                                    let new_offset = valid_bytes as u64;
-                                    let u = adapter_i.parse_usage(valid_text)?;
-                                    (new_offset, u)
-                                };
-                                Some((path, mtime, Some(usage), next_offset))
-                            })();
-                            let _ = tx.send(result);
-                        });
-                        rx.await.unwrap_or(None)
-                    })
-                    .await;
-                if let Some((path, mtime, usage_opt, next_offset)) = res {
-                    pinned = Some(path); // bound from now on
-                    last_mtime = Some(mtime);
-                    file_offset = next_offset;
-                    // `agent` is fixed from launch intent; the poller only updates
-                    // the usage snapshot (never relabels the pane). The activity-rail
-                    // git data is refreshed separately by the change watcher
-                    // (`spawn_change_watcher` → `refresh_changes`, 变化即刷新).
-                    if let Some(usage) = usage_opt {
-                        current_usage = Some(usage.clone());
-                        // Funnel through the AgentEvent reducer (the single UI input
-                        // path) rather than poking `usage` directly.
-                        if this
-                            .update(cx, |v, cx| {
-                                v.reduce_agent_event(tn_agent::AgentEvent::UsageUpdated(usage), cx);
-                            })
-                            .is_err()
-                        {
-                            break; // view dropped
-                        }
-                    }
-                }
-                exec.timer(Duration::from_secs(4)).await;
-            }
-        })
-        .detach();
-    }
-
-    /// Poll a realtime-capable adapter's internal event queue and reduce those
-    /// events through the same [`AgentEvent`](tn_agent::AgentEvent) funnel as
-    /// usage updates. This is intentionally opt-in via
-    /// `AgentAdapter::has_realtime_events()`: built-in Claude/Codex log parsers do
-    /// not gain another background task, while sidecar/JSON-RPC adapters can push
-    /// status/transcript/permission/tool facts into their queue from a reader
-    /// thread and have the UI consume them here.
-    pub(super) fn spawn_agent_event_poller(
-        cx: &mut Context<Self>,
-        adapter: std::sync::Arc<dyn tn_agent::AgentAdapter>,
-    ) {
-        let exec = cx.background_executor().clone();
-        let agent_id = adapter.descriptor().id.clone();
-        cx.spawn(
-            async move |this: WeakEntity<Self>, cx: &mut AsyncApp| loop {
-                exec.timer(Duration::from_millis(120)).await;
-                let events = adapter.drain_events();
-                let alive = this
-                    .update(cx, |v, cx| {
-                        if v.agent() != Some(agent_id.clone()) {
-                            return false;
-                        }
-                        for ev in events {
-                            v.reduce_agent_event(ev, cx);
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !alive {
-                    break;
-                }
-            },
-        )
-        .detach();
-    }
-
-    /// Watch the agent pane's working tree and refresh the activity-rail `git diff`
+    /// Watch the terminal pane's working tree and refresh the activity-rail `git diff`
     /// on each (debounced) change — 「变化即刷新」. Returns the live watcher (store it;
-    /// **dropping it stops watching**). Also does the initial populate. Noise dirs
+    /// **dropping it stops watching**). Noise dirs
     /// (`.git` churns on every git op incl. our own diff; build/dep dirs are huge +
     /// irrelevant) are filtered so a `cargo build` / git op doesn't spam refreshes.
     /// Bounded git runs off-thread in `refresh_changes`. `None` if unwatchable.
@@ -714,7 +491,7 @@ impl TerminalView {
         let exec = cx.background_executor().clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             // Gate: only watch inside a git repo. Watching a non-repo dir (e.g. the
-            // home dir when an agent runs in `~`) churns endlessly on AppData/cache
+            // home dir when a shell runs in `~`) churns endlessly on AppData/cache
             // writes for a diff that's always empty → periodic file-tree flicker.
             // The repo check is bounded + blocking, so run it on the bg executor (not
             // the UI thread). On false, drop the just-stored watcher so notify stops.
@@ -723,11 +500,11 @@ impl TerminalView {
                 .spawn(async move { crate::gitutil::is_inside_repo(&probe_root) })
                 .await;
             if !is_repo {
-                let _ = this.update(cx, |v, _| v.change_watcher = None);
-                return;
-            }
-            // Initial populate: pre-existing changes when the agent starts.
-            if this.update(cx, |v, cx| v.refresh_changes(cx)).is_err() {
+                let _ = this.update(cx, |v, _| {
+                    if matches!(v.effective_rail_source(), Some(super::RailSource::Local { root: current }) if current == root) {
+                        v.change_watcher = None;
+                    }
+                });
                 return;
             }
             while rx.next().await.is_some() {
@@ -748,10 +525,10 @@ impl TerminalView {
                         Either::Right(((), _)) => break,        // 静默期满 → 去刷新
                     }
                 }
-                // Stop once the pane is no longer an agent (rail gone) / view dropped.
+                // Stop once the panel closes / view dropped.
                 let go_on = this
                     .update(cx, |v, cx| {
-                        if v.agent().is_none() {
+                        if !v.rail_open {
                             return false;
                         }
                         v.refresh_changes(cx);
@@ -767,27 +544,3 @@ impl TerminalView {
         Some(watcher)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-    use tn_agent::{AgentDescriptor, AgentId, GenericAdapter};
-
-    fn registry() -> AgentRegistry {
-        AgentRegistry::new().with(Arc::new(GenericAdapter::new(AgentDescriptor::generic(
-            AgentId::new("codex"),
-            "Codex",
-        ))))
-    }
-
-    #[test]
-    fn command_line_agent_detection_uses_first_token_only() {
-        let reg = registry();
-        assert!(command_line_runs_agent("codex --resume", &reg));
-        assert!(!command_line_runs_agent("cat codex.md", &reg));
-    }
-}
-
-// is_noise_path 已移至 crate::gitutil(与 explorer 的树监听共用,审查⑨ 去重)。

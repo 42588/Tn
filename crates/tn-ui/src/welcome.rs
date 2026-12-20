@@ -5,10 +5,6 @@
 //! It's a Phosphor plate like the terminal panes (chrome, not a node in the
 //! split tree). Clicking a tile emits [`LaunchRequested`] with the profile
 //! index; the workspace spawns that pane into the tab (welcome → panes).
-//!
-//! The "最近" (recent projects) row from the prototype is 待端口 — it needs a
-//! recent-sessions data source (agent session cwd + mtime), tracked
-//! separately so we don't fake it.
 
 use std::sync::Arc;
 
@@ -16,57 +12,18 @@ use gpui::{
     div, prelude::*, px, rgb, rgba, Context, Div, FocusHandle, FontWeight, MouseButton,
     MouseDownEvent, SharedString,
 };
-use tn_agent::{AgentId, AgentRegistry};
 use tn_config::{Loaded, Profile, ProfileKind};
 
-use crate::style::{
-    col, cola, icon, plate, H0, H1, L2, L4, PH, PH_DIM, R_CARD, R_CHIP, R_PANEL, T0, T2, T3,
-    UI_SANS,
-};
+use crate::style::{col, plate, H0, H1, L2, L4, PH, PH_DIM, R_CARD, R_PANEL, T0, T2, UI_SANS};
 
 // ── Shared launch-tile helpers (mockup `.tile` / `.dot`) ────────────────────────
 // The welcome launchpad, the Quick Terminal launcher, and the command palette all
 // render the same per-profile identity (color + icon + sub-label). These free fns
 // are the single source so the three can't drift.
 
-/// A launch profile's detected agent, from its `agent` field or
-/// its command's first token. `None` = a plain shell / WSL / SSH.
-/// Whether a profile launches an agent — for the launch-surface grouping
-/// (agents-on-top). Registry-free: a declared `agent` field or `kind = "agent"`.
-/// The card itself resolves the descriptor for display; this only sorts.
-pub(crate) fn is_agent_profile(p: &Profile) -> bool {
-    p.agent.is_some() || matches!(p.kind, ProfileKind::Agent)
-}
-
-pub(crate) fn launch_agent_of(p: &Profile, reg: &AgentRegistry) -> Option<AgentId> {
-    // Same launch-intent resolution as `LaunchSpec::from_profile`: explicit
-    // `agent = "..."` matched against registered aliases then taken literally,
-    // else inferred from the command — agent-agnostic, no per-agent arm.
-    p.agent
-        .as_deref()
-        .map(|a| reg.match_command(a).unwrap_or_else(|| AgentId::new(a)))
-        .or_else(|| p.command.as_deref().and_then(|c| reg.match_command(c)))
-}
-
-/// A profile's identity accent (mockup `.tile.agent/.sh/.wsl` / `.dot`):
-/// explicit `accent`, else the agent's themed/descriptor accent / WSL violet /
-/// shell blue. Agent accent = theme `[agents.<id>]` override, then the agent
-/// descriptor's default, then the UI accent.
-pub(crate) fn launch_tile_accent(
-    t: &tn_config::Theme,
-    p: &Profile,
-    agent: Option<&AgentId>,
-    reg: &AgentRegistry,
-) -> tn_config::Color {
+pub(crate) fn launch_tile_accent(t: &tn_config::Theme, p: &Profile) -> tn_config::Color {
     if let Some(a) = p.accent {
         return a;
-    }
-    if let Some(id) = agent {
-        return t
-            .agents
-            .accent_for(id.as_str())
-            .or_else(|| reg.get(id).and_then(|d| d.accent))
-            .unwrap_or(t.ui.accent);
     }
     match p.kind {
         ProfileKind::Wsl => t.ui.accent_alt, // violet
@@ -74,13 +31,7 @@ pub(crate) fn launch_tile_accent(
     }
 }
 
-/// Tile sub-label (mockup `.td`: "Agent" / "PowerShell" / "Ubuntu"). For an
-/// agent it's the descriptor label (built-in or generic); else WSL distro / SSH
-/// host / a shell-kind label.
-pub(crate) fn launch_tile_sub(p: &Profile, agent: Option<&AgentId>, reg: &AgentRegistry) -> String {
-    if let Some(id) = agent {
-        return reg.descriptor_or_generic(id, &p.name).label;
-    }
+pub(crate) fn launch_tile_sub(p: &Profile) -> String {
     match p.kind {
         ProfileKind::Wsl => p
             .distro
@@ -117,21 +68,14 @@ pub(crate) struct CardId {
     pub accent: tn_config::Color,
 }
 
-/// Card identity for a launchable shell/agent profile (Agent / pwsh / …).
-pub(crate) fn profile_card(t: &tn_config::Theme, p: &Profile, reg: &AgentRegistry) -> CardId {
-    let agent = launch_agent_of(p, reg);
-    // 字形按身份给:Claude ✳ / Codex ◆ / 通用 agent ⟡ / shell ❯(差异总结 4-4)。
-    let glyph = match agent.as_ref().map(|a| a.as_str()) {
-        Some("claude") => "spark-claude",
-        Some("codex") => "spark-codex",
-        Some(_) => "spark",
-        None => "term",
-    };
+/// Card identity for a launchable shell profile.
+pub(crate) fn profile_card(t: &tn_config::Theme, p: &Profile) -> CardId {
+    let glyph = "term";
     CardId {
         name: p.name.clone(),
-        sub: launch_tile_sub(p, agent.as_ref(), reg),
+        sub: launch_tile_sub(p),
         glyph,
-        accent: launch_tile_accent(t, p, agent.as_ref(), reg),
+        accent: launch_tile_accent(t, p),
     }
 }
 
@@ -162,7 +106,7 @@ pub(crate) fn ssh_card(t: &tn_config::Theme) -> CardId {
 /// One launch-surface card after aggregation. Indices are into the surface's
 /// `discover_profiles` list, so a click resolves to the exact profile to launch.
 pub(crate) enum LaunchEntry {
-    /// A directly-launchable shell/agent profile.
+    /// A directly-launchable shell profile.
     Profile(usize),
     /// All discovered WSL distros, collapsed to one card (drill in, or auto-launch
     /// if there's only one).
@@ -171,13 +115,12 @@ pub(crate) enum LaunchEntry {
     SshPrompt,
 }
 
-/// Collapse a discovered-profile list into launch cards: each shell/agent profile
+/// Collapse a discovered-profile list into launch cards: each shell profile
 /// stays its own card; **all** WSL distros fold into ONE [`LaunchEntry::Wsl`] (only
 /// when ≥1 exists); a single SSH prompt card is always appended. Configured SSH
 /// profiles fold into that prompt instead of appearing as separate launch tiles.
 pub(crate) fn launch_entries(profiles: &[Profile]) -> Vec<LaunchEntry> {
-    let mut agents = Vec::new();
-    let mut shells = Vec::new();
+    let mut out = Vec::new();
     let mut wsl = Vec::new();
     for (i, p) in profiles.iter().enumerate() {
         if !crate::workspace::is_launchable(p) {
@@ -186,16 +129,9 @@ pub(crate) fn launch_entries(profiles: &[Profile]) -> Vec<LaunchEntry> {
         match p.kind {
             ProfileKind::Wsl => wsl.push(i),
             ProfileKind::Ssh => {} // folded into the SSH prompt launcher
-            // Agents lead, then plain shells — the headline use case first, so
-            // welcome/launcher read agents-on-top (用户要的排版). Grouping is by the
-            // profile's declared `agent` field (registry-free; the card itself
-            // resolves the descriptor for display).
-            _ if is_agent_profile(p) => agents.push(LaunchEntry::Profile(i)),
-            _ => shells.push(LaunchEntry::Profile(i)),
+            _ => out.push(LaunchEntry::Profile(i)),
         }
     }
-    let mut out = agents;
-    out.append(&mut shells);
     if !wsl.is_empty() {
         out.push(LaunchEntry::Wsl(wsl));
     }
@@ -253,14 +189,9 @@ pub(crate) fn launch_rows(profiles: &[Profile], wsl_drill: bool, query: &str) ->
 }
 
 /// The [`CardId`] for a flat launch row (palette / split-launcher rendering).
-pub(crate) fn row_card(
-    t: &tn_config::Theme,
-    profiles: &[Profile],
-    row: &LaunchRow,
-    reg: &AgentRegistry,
-) -> CardId {
+pub(crate) fn row_card(t: &tn_config::Theme, profiles: &[Profile], row: &LaunchRow) -> CardId {
     match row {
-        LaunchRow::Profile(i) => profile_card(t, &profiles[*i], reg),
+        LaunchRow::Profile(i) => profile_card(t, &profiles[*i]),
         LaunchRow::DrillWsl => wsl_card(t, wsl_distros(profiles).len()),
         LaunchRow::SshPrompt => ssh_card(t),
         // SHEET 06-A:⌂ t3 中性字形 + SETTINGS 来源 tag。
@@ -293,23 +224,8 @@ pub(crate) fn title_case_hotkey(s: &str) -> String {
 /// The identity glyph char for a [`CardId::glyph`] key — the mono "会话所有者" 记号
 /// shared by every launch surface (welcome / ghost / split), so a profile reads the
 /// same on all three.
-/// Agent 身份字形(SHEET 01/02/04/06/07 一表):Claude ✳ · Codex ◆ · 其余 ⟡。
-/// tab 字形、agent 头像与磁贴/面板行共用,身份字形不再各处漂移(差异总结 1-3/2-5)。
-pub(crate) fn agent_glyph_ch(id: &str) -> &'static str {
-    match id {
-        "claude" => "✳",
-        "codex" => "◆",
-        _ => "⟡",
-    }
-}
-
 pub(crate) fn launch_glyph_ch(glyph: &str) -> &'static str {
-    // 字形身份表(二轮差异总结 4-4/P1):pwsh ❯ · WSL ⌬ · SSH ⇄ · Claude ✳ ·
-    // Codex ◆ · 通用 agent ⟡(SHEET 02-B amark.gen)。
     match glyph {
-        "spark" => "⟡",
-        "spark-claude" => "✳",
-        "spark-codex" => "◆",
         "term" => "❯",
         "wsl" => "⌬",
         "external" => "⇄",
@@ -396,17 +312,6 @@ pub struct LaunchRequested(pub usize);
 /// Emitted when the SSH tile is clicked to request the interactive SSH connector prompt.
 pub struct SshPromptRequested;
 
-/// Emitted by the「+ 添加 Agent」tile → workspace opens the agent editor (add mode).
-pub struct AddAgentRequested;
-
-/// Emitted by a custom agent tile's ✎ → workspace opens the editor (edit mode).
-/// Carries the profile index into the view's profile list.
-pub struct EditAgentRequested(pub usize);
-
-/// Emitted by a custom agent tile's ✕ → workspace deletes that agent.
-/// Carries the profile index into the view's profile list.
-pub struct DeleteAgentRequested(pub usize);
-
 pub struct WelcomeView {
     config: Arc<Loaded>,
     profiles: Vec<Profile>,
@@ -425,11 +330,6 @@ impl WelcomeView {
         }
     }
 
-    // `tile_accent` / `tile_sub` / agent detection now live as module-level free fns
-    // (`launch_tile_accent` / `launch_tile_sub` / `launch_agent_of`) — shared with the
-    // Quick Terminal launcher (and the command palette's identity dot) so all three
-    // render the identical mockup `.tile`/.dot identity.
-
     /// 启动磁贴 — 共用 [`launch_tile_shape`](crate::welcome::launch_tile_shape)(150 宽,
     /// 欢迎页为点击启动、无键盘游标 → 不取选中态),仅挂自己的点击处理。profile / WSL /
     /// SSH / back tile 共享此壳,与幽灵启动器同一 tile 家族。
@@ -444,133 +344,14 @@ impl WelcomeView {
             .on_mouse_down(MouseButton::Left, cx.listener(on_down))
     }
 
-    /// A profile launch tile → emits [`LaunchRequested`] for its index. A
-    /// user-created agent (declared in config `[[agents]]`) also gets inline
-    /// ✎/✕ affordances so it's editable/removable without touching config.toml.
     fn tile(&self, i: usize, p: &Profile, cx: &mut Context<Self>) -> Div {
-        let reg = crate::agent_host::agent_registry(cx);
-        let card = self.card_tile(
-            profile_card(&self.config.theme, p, &reg),
+        self.card_tile(
+            profile_card(&self.config.theme, p),
             move |_this, _e, _w, cx| cx.emit(LaunchRequested(i)),
             cx,
-        );
-        if self.is_managed_agent(p) {
-            card.relative().child(self.agent_tile_actions(i, cx))
-        } else {
-            card
-        }
+        )
     }
 
-    /// Whether this profile is a user-created agent (its `agent` id is declared in
-    /// config `[[agents]]`) → gets the inline edit/delete affordances. The shipped
-    /// generic "agent" qualifies too — it's just a config entry like any other.
-    fn is_managed_agent(&self, p: &Profile) -> bool {
-        p.kind == ProfileKind::Agent
-            && p.agent
-                .as_deref()
-                .is_some_and(|id| self.config.config.agents.iter().any(|a| a.id == id))
-    }
-
-    /// The「+ 添加 Agent」tile (always present in the agents row) → opens the
-    /// in-app agent editor so a new CLI can be added without editing config.toml.
-    /// SHEET 07 `.ltile.add`:透底 + h0 边 + 居中内容(与实体磁贴区分的「空位」)。
-    fn add_agent_tile(&self, cx: &mut Context<Self>) -> Div {
-        let ui = &self.config.theme.ui;
-        let crest = col(ui.palette_selected); // L4
-        let mono = SharedString::from(self.config.font().family.clone());
-        div()
-            .w(px(150.))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(4.))
-            .pt(px(14.))
-            .px(px(14.))
-            .pb(px(12.))
-            .rounded(px(R_CARD))
-            .border_1()
-            .border_color(rgba(H0))
-            .hover(move |s| s.bg(crest).border_color(rgba(H1)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _e, _w, cx| cx.emit(AddAgentRequested)),
-            )
-            .child(
-                div()
-                    .font_family(mono)
-                    .text_size(px(15.))
-                    .font_weight(FontWeight(600.))
-                    .text_color(rgb(T3))
-                    .child("+"),
-            )
-            .child(
-                div()
-                    .text_size(px(crate::style::FS_CAPTION))
-                    .font_weight(FontWeight(500.))
-                    .text_color(rgb(T2))
-                    .child("添加 Agent"),
-            )
-    }
-
-    /// The inline ✎ (edit) / ✕ (delete) cluster at a custom agent tile's top-right.
-    /// Each button `stop_propagation`s so it doesn't also launch the tile.
-    fn agent_tile_actions(&self, i: usize, cx: &mut Context<Self>) -> Div {
-        let ui = &self.config.theme.ui;
-        let red = self.config.theme.ansi.red;
-        let raised = col(ui.surface_2); // L2 小件
-        div()
-            .absolute()
-            .top(px(8.))
-            .right(px(8.))
-            .flex()
-            .flex_row()
-            .gap(px(4.))
-            .child(
-                div()
-                    .w(px(20.))
-                    .h(px(20.))
-                    .rounded(px(R_CHIP))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(raised)
-                    .border_1()
-                    .border_color(rgba(H1))
-                    .hover(|s| s.border_color(rgba(PH_DIM)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |_t, _e, _w, cx| {
-                            cx.stop_propagation();
-                            cx.emit(EditAgentRequested(i));
-                        }),
-                    )
-                    .child(icon("pen", 11., ui.muted)),
-            )
-            .child(
-                div()
-                    .w(px(20.))
-                    .h(px(20.))
-                    .rounded(px(R_CHIP))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(raised)
-                    .border_1()
-                    .border_color(rgba(H1))
-                    .hover(|s| s.border_color(cola(red, 0.5)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |_t, _e, _w, cx| {
-                            cx.stop_propagation();
-                            cx.emit(DeleteAgentRequested(i));
-                        }),
-                    )
-                    .child(icon("close", 11., ui.muted)),
-            )
-    }
-
-    /// The aggregated WSL tile: drill into the distro sub-grid (or launch the lone one).
     fn wsl_tile(&self, distros: Vec<usize>, cx: &mut Context<Self>) -> Div {
         self.card_tile(
             wsl_card(&self.config.theme, distros.len()),
@@ -636,18 +417,12 @@ impl WelcomeView {
 
 impl gpui::EventEmitter<LaunchRequested> for WelcomeView {}
 impl gpui::EventEmitter<SshPromptRequested> for WelcomeView {}
-impl gpui::EventEmitter<AddAgentRequested> for WelcomeView {}
-impl gpui::EventEmitter<EditAgentRequested> for WelcomeView {}
-impl gpui::EventEmitter<DeleteAgentRequested> for WelcomeView {}
 
 impl Render for WelcomeView {
     fn render(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = &self.config.theme.ui;
         let mono = SharedString::from(self.config.font().family.clone());
 
-        // Grouped for a clean two-row launchpad: configured agents on top, shells +
-        // WSL + SSH below (用户要的排版). Drilling into WSL shows a Back tile + the
-        // distros in one wrapping row.
         let row = || {
             div()
                 .flex()
@@ -664,33 +439,19 @@ impl Render for WelcomeView {
             }
             row().w(px(640.)).children(v)
         } else {
-            let mut agents = Vec::new();
             let mut others = Vec::new();
             for e in launch_entries(&self.profiles) {
                 match e {
                     LaunchEntry::Profile(i) => {
                         let p = self.profiles[i].clone();
                         let tile = self.tile(i, &p, cx);
-                        if is_agent_profile(&p) {
-                            agents.push(tile); // agents → top row
-                        } else {
-                            others.push(tile); // PowerShell → bottom row
-                        }
+                        others.push(tile);
                     }
                     LaunchEntry::Wsl(d) => others.push(self.wsl_tile(d, cx)), // WSL → bottom
                     LaunchEntry::SshPrompt => others.push(self.ssh_tile(cx)), // SSH → bottom
                 }
             }
-            // The「+ 添加 Agent」tile closes the agents row — always offered, so the
-            // launchpad is the entry point for adding a custom CLI (no config.toml).
-            agents.push(self.add_agent_tile(cx));
-            div()
-                .w(px(640.))
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(row().children(agents)) // always non-empty (≥ the 添加 tile)
-                .child(row().children(others))
+            row().w(px(640.)).children(others)
         };
 
         // 幽灵终端热键随 config 显示(与幽灵终端页脚同源),避免改键后欢迎页文案漂移。
@@ -755,7 +516,7 @@ impl Render for WelcomeView {
                             .child(if self.wsl_open {
                                 "选择一个 WSL 发行版 — ‹ 返回 回到启动器"
                             } else {
-                                "TERMINAL INSTRUMENT — 人与智能体共用的终端"
+                                "TERMINAL INSTRUMENT — 本地与远程终端"
                             }),
                     ),
             )
@@ -800,7 +561,6 @@ mod tests {
             distro: distro.map(Into::into),
             host: host.map(Into::into),
             user: None,
-            agent: None,
             accent: None,
             glyph: None,
         }
@@ -834,7 +594,13 @@ mod tests {
     #[test]
     fn launch_rows_query_filters_and_keeps_wsl_card_for_distro_names() {
         let profiles = vec![
-            prof("pwsh", ProfileKind::Shell, None, None, Some("powershell.exe")),
+            prof(
+                "pwsh",
+                ProfileKind::Shell,
+                None,
+                None,
+                Some("powershell.exe"),
+            ),
             prof("Ubuntu", ProfileKind::Wsl, Some("Ubuntu"), None, None),
             prof("Debian", ProfileKind::Wsl, Some("Debian"), None, None),
             prof("box", ProfileKind::Ssh, None, Some("h"), None),
@@ -879,24 +645,5 @@ mod tests {
         assert_eq!(e.len(), 2); // pwsh + SSH placeholder, no WSL card
         assert!(matches!(e[0], LaunchEntry::Profile(0)));
         assert!(matches!(e[1], LaunchEntry::SshPrompt));
-    }
-
-    #[test]
-    fn launch_entries_puts_agents_before_shells() {
-        let profiles = vec![
-            prof(
-                "pwsh",
-                ProfileKind::Shell,
-                None,
-                None,
-                Some("powershell.exe"),
-            ),
-            prof("Agent", ProfileKind::Agent, None, None, Some("agent")),
-        ];
-        let e = launch_entries(&profiles);
-        // The generic Agent tile leads, then the pwsh shell, then SSH placeholder.
-        assert!(matches!(e[0], LaunchEntry::Profile(1)));
-        assert!(matches!(e[1], LaunchEntry::Profile(0)));
-        assert!(matches!(e[2], LaunchEntry::SshPrompt));
     }
 }

@@ -27,10 +27,6 @@ use crate::explorer::{
     OpenFile,
 };
 use crate::layout::{LayoutNode, LayoutPane, Layouts, SLOTS};
-use crate::local_dir_picker::{
-    read_local_dirs, windows_virtual_root, LocalDirAction, LocalDirFocus, LocalDirPicker,
-    WorkdirRecents,
-};
 use crate::perf::PerfStats;
 use crate::quick_look::{QuickLook, QuickLookEvent};
 use crate::remote_dir_picker::{PickerEntry, PickerSource, RemoteDirPicker};
@@ -38,17 +34,13 @@ use crate::ssh_recents::{AuthBadge, SshRecents};
 use crate::terminal_view::{
     is_host_process_path, CwdChanged, FileNamespace, FilesChanged, LaunchSpec, OpenInQuickLook,
     RailFileTarget, SshCloseRequested, SshConnected, SshRememberPassword, SshRetryRequested,
-    TerminalView, UsageUpdated,
+    TerminalView,
 };
 use crate::welcome::{launch_rows, row_card, wsl_distros, LaunchRequested, LaunchRow, WelcomeView};
-use tn_agent::AgentId;
 use tn_pty::remote_fs::{RemoteFileService, RemotePath, SftpFileService};
 
 pub(crate) type PaneId = u64;
 
-const AGENT_DIR_PANEL_H: f32 = 500.0;
-const AGENT_DIR_RECENTS_H: f32 = 158.0;
-const AGENT_DIR_LIST_H: f32 = 176.0;
 const PET_HISTORY_PANEL_W: f32 = 320.0;
 const PET_HISTORY_PET_BOX_W: f32 = 100.0;
 const PET_HISTORY_GAP: f32 = 12.0;
@@ -75,45 +67,6 @@ fn truncate_label(s: &str, max: usize) -> String {
         t
     } else {
         s.to_string()
-    }
-}
-
-/// Pretty model id for the status bar (`claude-opus-4-7` → `Opus 4.7`).
-pub(crate) fn short_model(id: &str) -> String {
-    let l = id.to_ascii_lowercase();
-    let fam = if l.contains("opus") {
-        "Opus"
-    } else if l.contains("sonnet") {
-        "Sonnet"
-    } else if l.contains("haiku") {
-        "Haiku"
-    } else if l.contains("gpt") || l.contains("codex") {
-        "GPT"
-    } else {
-        return id.to_string();
-    };
-    // 保留小数点:`gpt-5.5 xhigh` → `GPT 5.5`(曾丢成「GPT 55」,差异总结 2-7)。
-    let ver: String = id
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '-' || *c == '.')
-        .collect::<String>()
-        .trim_matches(|c| c == '-' || c == '.')
-        .replace('-', ".");
-    if ver.is_empty() {
-        fam.to_string()
-    } else {
-        format!("{fam} {ver}")
-    }
-}
-
-/// Humanize a token count (`444731` → `444K`, `1000000` → `1.0M`).
-pub(crate) fn human_tokens(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{}K", n / 1_000)
-    } else {
-        n.to_string()
     }
 }
 
@@ -219,7 +172,7 @@ fn git_branch() -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// Whether a profile can be launched now: a command-bearing shell/agent, a WSL
+/// Whether a profile can be launched now: a command-bearing shell, a WSL
 /// distro (`wsl.exe` over the local ConPTY), or an SSH host (russh backend).
 pub(crate) fn is_launchable(p: &tn_config::Profile) -> bool {
     use tn_config::ProfileKind;
@@ -230,155 +183,13 @@ pub(crate) fn is_launchable(p: &tn_config::Profile) -> bool {
     }
 }
 
-fn is_removed_builtin_agent_profile(
-    p: &tn_config::Profile,
-    declared_agents: &std::collections::HashSet<String>,
-) -> bool {
-    if p.kind != tn_config::ProfileKind::Agent {
-        return false;
-    }
-    let id = p
-        .agent
-        .as_deref()
-        .or(p.command.as_deref())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    matches!(id.as_str(), "claude" | "codex") && !declared_agents.contains(&id)
-}
-
-fn is_launchable_agent_profile(p: &tn_config::Profile) -> bool {
-    (p.kind == tn_config::ProfileKind::Agent || p.agent.is_some())
-        && p.command.as_deref().is_some_and(|c| !c.is_empty())
-}
-
-fn generic_agent_profile() -> tn_config::Profile {
-    tn_config::Profile {
-        name: "Agent".into(),
-        kind: tn_config::ProfileKind::Agent,
-        command: Some("agent".into()),
-        args: Vec::new(),
-        cwd: None,
-        distro: None,
-        host: None,
-        user: None,
-        agent: Some("agent".into()),
-        accent: None,
-        glyph: Some("spark".into()),
-    }
-}
-
-/// Lowercase ascii-alnum slug (`"Gemini CLI"` → `"gemini-cli"`): non-alnum runs
-/// collapse to one `-`, trimmed. Empty when the input has no ascii alnum (e.g. a
-/// purely-CJK name) — callers fall back to another source. Used to derive a
-/// stable `AgentId` from the agent editor's name/command.
-fn slugify(s: &str) -> String {
-    let mut out = String::new();
-    let mut dash = false;
-    for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            dash = false;
-        } else if !out.is_empty() && !dash {
-            out.push('-');
-            dash = true;
-        }
-    }
-    out.trim_matches('-').to_string()
-}
-
-/// First non-empty slug among `candidates`, else `"agent"`.
-fn first_nonempty_slug(candidates: &[&str]) -> String {
-    candidates
-        .iter()
-        .map(|c| slugify(c))
-        .find(|s| !s.is_empty())
-        .unwrap_or_else(|| "agent".to_string())
-}
-
-/// `base`, or `base-2`/`base-3`/… if already taken — a unique agent id.
-fn unique_agent_id(base: &str, existing: &std::collections::HashSet<String>) -> String {
-    if !existing.contains(base) {
-        return base.to_string();
-    }
-    (2..)
-        .map(|n| format!("{base}-{n}"))
-        .find(|c| !existing.contains(c))
-        .expect("infinite range yields a free id")
-}
-
-/// A short display label (first whitespace word, capped) for the header `short`.
-fn short_name(name: &str) -> String {
-    name.split_whitespace()
-        .next()
-        .unwrap_or(name)
-        .chars()
-        .take(16)
-        .collect()
-}
-
-/// Collapse duplicate **agent** tiles by resolved agent id — an agent shows once
-/// in the launcher. Keeps the **last** occurrence (most-recently-saved wins), so a
-/// freshly added/edited agent supersedes a stale leftover — e.g. a `claude`
-/// profile written by an older default config that resurfaces once the user
-/// declares a `claude` `[[agents]]` (the dup the user hit). Non-agent profiles
-/// (shell / WSL / SSH) are never deduped — those can legitimately repeat.
-fn dedup_agent_profiles(profiles: Vec<tn_config::Profile>) -> Vec<tn_config::Profile> {
-    let key = |p: &tn_config::Profile| -> Option<String> {
-        if p.kind != tn_config::ProfileKind::Agent {
-            return None;
-        }
-        let k = p
-            .agent
-            .clone()
-            .or_else(|| p.command.clone())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        (!k.is_empty()).then_some(k)
-    };
-    let mut last: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (i, p) in profiles.iter().enumerate() {
-        if let Some(k) = key(p) {
-            last.insert(k, i);
-        }
-    }
-    profiles
-        .into_iter()
-        .enumerate()
-        .filter(|(i, p)| key(p).map_or(true, |k| last.get(&k) == Some(i)))
-        .map(|(_, p)| p)
-        .collect()
-}
-
 /// The launcher's profiles: the configured `[[profiles]]` plus every installed
 /// WSL distro not already covered by a config profile — so users get *all* their
 /// distros without editing config (the default config ships only one). Shells
 /// out to `wsl.exe` once (cache the result; don't call per render). Docker's
 /// internal `docker-desktop*` distros are skipped (not interactive shells).
 pub(crate) fn discover_profiles(config: &Loaded) -> Vec<tn_config::Profile> {
-    let declared_agents: std::collections::HashSet<String> = config
-        .config
-        .agents
-        .iter()
-        .map(|a| a.id.to_ascii_lowercase())
-        .collect();
-    let removed_builtin_agent = config
-        .config
-        .profiles
-        .iter()
-        .any(|p| is_removed_builtin_agent_profile(p, &declared_agents));
-    let mut profiles: Vec<_> = config
-        .config
-        .profiles
-        .iter()
-        .filter(|p| !is_removed_builtin_agent_profile(p, &declared_agents))
-        .cloned()
-        .collect();
-    if removed_builtin_agent && !profiles.iter().any(is_launchable_agent_profile) {
-        profiles.push(generic_agent_profile());
-    }
-    // One tile per agent: collapse duplicate agent profiles (e.g. a stale `claude`
-    // from an older default config alongside a freshly added one). Latest wins.
-    let mut profiles = dedup_agent_profiles(profiles);
+    let mut profiles = config.config.profiles.clone();
     let configured: std::collections::HashSet<String> = profiles
         .iter()
         .filter(|p| p.kind == tn_config::ProfileKind::Wsl)
@@ -399,7 +210,6 @@ pub(crate) fn discover_profiles(config: &Loaded) -> Vec<tn_config::Profile> {
             distro: Some(distro),
             host: None,
             user: None,
-            agent: None,
             // No explicit accent → `launch_tile_accent` derives the WSL identity
             // (violet, mockup `.dot`/`.tile.wsl` = --violet). (Was a hardcoded blue.)
             accent: None,
@@ -480,7 +290,7 @@ fn explorer_root_from_parts(
 fn open_folder_should_use_native_picker(spec: Option<&LaunchSpec>) -> bool {
     // No spec = the welcome launchpad (focused pane is the `WELCOME_DUMMY`, with no
     // live `LaunchSpec`): open the native folder picker so the chosen directory
-    // becomes the explorer root — and thus the cwd for the next agent/shell tile.
+    // becomes the explorer root — and thus the cwd for the next shell tile.
     // SSH (SFTP) and WSL (\\wsl$ local UNC) panes use the in-app navigable picker
     // instead, so you can browse the Linux tree (with 上级/进入/确认) rather than the
     // Windows-rooted native dialog. Only Host panes / welcome use the native picker.
@@ -496,18 +306,14 @@ fn workspace_overlay_freezes_pane_focus(
     layout_manager_open: bool,
     quick_look_open: bool,
     ssh_prompt_open: bool,
-    agent_form_open: bool,
     remote_dir_picker_open: bool,
-    agent_dir_picker_open: bool,
 ) -> bool {
     palette_open
         || split_launcher_open
         || layout_manager_open
         || quick_look_open
         || ssh_prompt_open
-        || agent_form_open
         || remote_dir_picker_open
-        || agent_dir_picker_open
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -945,10 +751,6 @@ pub struct Workspace {
     remote_dir_needs_focus: bool,
     remote_dir_scroll: UniformListScrollHandle,
     remote_fs: Arc<dyn RemoteFileService>,
-    /// Local host workdir picker opened from welcome Agent tiles.
-    agent_dir_picker: Option<LocalDirPicker>,
-    agent_dir_focus: FocusHandle,
-    agent_dir_needs_focus: bool,
     /// Per-pane explorer view state (expansion + selection). The single
     /// `explorer` entity renders one pane at a time; switching focus saves the
     /// outgoing pane's snapshot here and restores the incoming pane's, so each
@@ -1036,9 +838,9 @@ pub struct Workspace {
     /// Opt-in render instrumentation (TN_PERF, see docs/质量保障/性能分析报告.md): how often the
     /// workspace chrome re-renders and how long it takes. Panes are embedded as
     /// entities, so terminal output frames don't trigger this — only the
-    /// workspace's own notifies (usage updates, tab/split/focus, palette) do.
+    /// workspace's own notifies (tab/split/focus, palette) do.
     perf: PerfStats,
-    /// Tracks whether QuickLook was opened from an agent activity-rail card.
+    /// Tracks whether QuickLook was opened from a Git activity-rail card.
     /// `None`  → opened from the explorer (↑↓ nav uses `explorer.select_adjacent_file`).
     /// `Some(id)` → opened from pane `id`'s rail (↑↓ nav stays within that rail's
     ///              changed-file list using `TerminalView::rail_nav`).
@@ -1052,9 +854,7 @@ pub struct Workspace {
     ssh_prompt_focus: FocusHandle,
     ssh_prompt_needs_focus: bool,
     ssh_prompt_intent: Option<SshPromptIntent>,
-    /// Tracks whether IME is currently disabled by an overlay (the SSH target
-    /// box, or the agent editor's command field — both ASCII), to avoid redundant
-    /// `ImmAssociateContextEx` calls every render frame.
+    /// 在 SSH 地址输入框中临时禁用输入法。
     ime_disabled: bool,
     /// Remembered SSH endpoints (A1). The connector lists these for one-keystroke
     /// reconnect; a successful connect upserts the target here.
@@ -1070,70 +870,6 @@ pub struct Workspace {
     /// rarely changes mid-session).
     ssh_config_hosts: Vec<tn_pty::SshHostEntry>,
 
-    // ── 添加/编辑 Agent overlay (the in-app agent editor — no more hand-editing
-    // config.toml `[[agents]]`). A config-level (generic) agent: terminal +
-    // activity rail, no usage telemetry (that needs a built-in/external adapter).
-    /// The agent editor overlay is open.
-    agent_form_open: bool,
-    /// The working draft (name / command / accent index / cursor ownership).
-    agent_form: AgentForm,
-    /// Which text field of the editor is being edited.
-    agent_form_field: AgentField,
-    /// IME preedit buffer for the **name** field (the command field is ASCII, so
-    /// IME is disabled while it's focused). Mirrors `ssh_rename_marked`.
-    agent_form_marked: Option<String>,
-    /// `Some` when **editing** an existing agent (carries the id + the old profile
-    /// name to replace in config); `None` when **adding** a new one.
-    agent_form_edit: Option<AgentEdit>,
-    agent_form_focus: FocusHandle,
-    agent_form_needs_focus: bool,
-}
-
-/// Which text field of the 添加/编辑 Agent overlay is active.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AgentField {
-    Name,
-    Command,
-    /// The advanced telemetry-sidecar command (ASCII, IME off like Command).
-    Sidecar,
-}
-
-/// The working draft of the 添加/编辑 Agent overlay.
-#[derive(Clone, Default)]
-struct AgentForm {
-    name: String,
-    command: String,
-    /// Picker index into [`tn_config::ACCENT_SWATCHES`] (default `0`).
-    accent_idx: usize,
-    /// The agent paints its own cursor (Ink TUI) → the terminal hides its block.
-    /// Default on (most agent CLIs are Ink-based).
-    manages_cursor: bool,
-    /// Advanced: a stdio/JSONL telemetry sidecar command. Empty = generic (no
-    /// telemetry). When set, the agent gets the usage ring + realtime chips.
-    sidecar: String,
-    /// Advanced: the sidecar reaches the network → spawn behind a confirm card
-    /// (`remote_daemon` runtime + `allow_network`). Only meaningful with a sidecar.
-    networked: bool,
-}
-
-impl AgentForm {
-    /// The picked accent (`accent_idx` indexes [`tn_config::ACCENT_SWATCHES`];
-    /// clamps to the first swatch if somehow out of range).
-    fn accent(&self) -> tn_config::Color {
-        tn_config::ACCENT_SWATCHES
-            .get(self.accent_idx)
-            .or_else(|| tn_config::ACCENT_SWATCHES.first())
-            .map(|(_, c)| *c)
-            .expect("ACCENT_SWATCHES is non-empty")
-    }
-}
-
-/// Context for **editing** an existing agent (vs adding): the id to preserve and
-/// the old profile name, so save can replace the right config blocks.
-#[derive(Clone)]
-struct AgentEdit {
-    old_id: String,
-    old_profile_name: String,
 }
 
 #[derive(Clone, Copy)]
@@ -1255,7 +991,7 @@ impl Workspace {
             match ev {
                 QuickLookEvent::Nav(delta) => {
                     if let Some(pane_id) = ws.ql_rail_pane {
-                        // QuickLook was opened from an agent rail card → navigate
+                        // QuickLook was opened from a Git rail card → navigate
                         // within that pane's changed-file list only.
                         let result = ws
                             .panes
@@ -1302,7 +1038,7 @@ impl Workspace {
                     ws.finish_quit(cx);
                 }
                 QuickLookEvent::FileSaved(_path) => {
-                    // Editor saved a file → refresh every agent pane's「本次改动」now
+                    // Editor saved a file → refresh each pane's「本次改动」now
                     // (synchronous + deterministic; `refresh_changes` no-ops on plain
                     // shells and recomputes git only for panes whose cwd covers it).
                     for view in ws.panes.values() {
@@ -1338,9 +1074,6 @@ impl Workspace {
             ws.toggle_pet_history(cx);
         })
         .detach();
-        // Welcome launchpad events: launch a tile, open the SSH connector, or
-        // add/edit/delete a custom agent (the in-app agent editor). Shared with
-        // `reload_agents` so the recreated launchpad re-attaches identically.
         Self::subscribe_welcome(&welcome, cx);
         let mut ws = Self {
             tabs: Vec::new(),
@@ -1361,9 +1094,6 @@ impl Workspace {
             remote_dir_needs_focus: false,
             remote_dir_scroll: UniformListScrollHandle::default(),
             remote_fs: SftpFileService::shared(),
-            agent_dir_picker: None,
-            agent_dir_focus: cx.focus_handle(),
-            agent_dir_needs_focus: false,
             explorer_states: HashMap::new(),
             explorer_pane: None,
             quick_look,
@@ -1413,13 +1143,6 @@ impl Workspace {
             ssh_rename: None,
             ssh_rename_marked: None,
             ssh_config_hosts: tn_pty::list_ssh_config_hosts(),
-            agent_form_open: false,
-            agent_form: AgentForm::default(),
-            agent_form_field: AgentField::Name,
-            agent_form_marked: None,
-            agent_form_edit: None,
-            agent_form_focus: cx.focus_handle(),
-            agent_form_needs_focus: false,
         };
         // First tab: the welcome launchpad on a normal launch. But the headless
         // self-test (TN_AUTOQUIT) + scripted demo (TN_DEMO) drive the *first pane*
@@ -1457,184 +1180,16 @@ impl Workspace {
     /// Launch the profile at `index` (welcome tile click) into the active tab,
     /// turning a welcome tab into a pane tree.
     fn launch_in_active_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        let reg = crate::agent_host::agent_registry(cx);
         let spec = self
             .launch_profiles
             .get(index)
-            .and_then(|p| LaunchSpec::from_profile(p, &reg))
+            .and_then(LaunchSpec::from_profile)
             .unwrap_or_else(LaunchSpec::pwsh);
         let id = self.spawn_pane_with(cx, spec);
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.root = Node::Leaf(id);
             tab.focused = id;
             tab.welcome = false;
-        }
-    }
-
-    fn launch_in_active_tab_with_cwd(
-        &mut self,
-        index: usize,
-        cwd: std::path::PathBuf,
-        cx: &mut Context<Self>,
-    ) {
-        let reg = crate::agent_host::agent_registry(cx);
-        let spec = self
-            .launch_profiles
-            .get(index)
-            .and_then(|p| LaunchSpec::from_profile(p, &reg))
-            .map(|spec| spec.with_cwd(cwd))
-            .unwrap_or_else(LaunchSpec::pwsh);
-        let id = self.spawn_pane_with(cx, spec);
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.root = Node::Leaf(id);
-            tab.focused = id;
-            tab.welcome = false;
-        }
-    }
-
-    fn welcome_workdir_seed(&self, cx: &Context<Self>) -> Option<std::path::PathBuf> {
-        self.explorer
-            .read(cx)
-            .root_path()
-            .filter(|p| is_host_process_path(p.as_path()))
-    }
-
-    fn open_agent_dir_picker(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(profile) = self.launch_profiles.get(index) else {
-            return;
-        };
-        let seed = self.welcome_workdir_seed(cx);
-        let recents = WorkdirRecents::load().sorted_with_seed(seed.clone());
-        let initial = seed
-            .or_else(|| recents.first().map(|r| r.path.clone()))
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(windows_virtual_root);
-        let mut picker = LocalDirPicker::new(index, profile.name.clone(), initial, recents);
-        self.load_agent_dir_picker_dirs(&mut picker);
-        self.agent_dir_picker = Some(picker);
-        self.agent_dir_needs_focus = true;
-        self.palette_open = false;
-        self.app_menu_open = false;
-        self.split_launcher_open = false;
-        self.layout_manager_open = false;
-        self.remote_dir_picker = None;
-        cx.notify();
-    }
-
-    fn load_agent_dir_picker_dirs(&mut self, picker: &mut LocalDirPicker) {
-        match read_local_dirs(&picker.current) {
-            Ok(dirs) => picker.apply_dirs(dirs),
-            Err(e) => {
-                tracing::warn!(path = %picker.current.display(), error = %e, "read local workdir failed");
-                picker.apply_dirs(Vec::new());
-            }
-        }
-    }
-
-    fn refresh_agent_dir_picker(&mut self, cx: &mut Context<Self>) {
-        if let Some(mut picker) = self.agent_dir_picker.take() {
-            self.load_agent_dir_picker_dirs(&mut picker);
-            self.agent_dir_picker = Some(picker);
-            cx.notify();
-        }
-    }
-
-    fn cancel_agent_dir_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.agent_dir_picker = None;
-        self.refocus_active(window, cx);
-        cx.notify();
-    }
-
-    fn confirm_agent_dir_picker(&mut self, cx: &mut Context<Self>) {
-        let Some(picker) = self.agent_dir_picker.take() else {
-            return;
-        };
-        let cwd = picker.launch_cwd();
-        let mut recents = WorkdirRecents::load();
-        recents.record(cwd.clone());
-        recents.save();
-        self.launch_in_active_tab_with_cwd(picker.agent_index, cwd, cx);
-        cx.notify();
-    }
-
-    fn browse_agent_dir_picker(&mut self, cx: &mut Context<Self>) {
-        let recv = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: None,
-        });
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            if let Ok(Ok(Some(paths))) = recv.await {
-                if let Some(path) = paths.into_iter().next() {
-                    let _ = this.update(cx, |ws, cx| {
-                        if let Some(mut picker) = ws.agent_dir_picker.take() {
-                            picker.current = path.clone();
-                            picker.selected = path;
-                            picker.focus = LocalDirFocus::Directories;
-                            picker.dir_sel = 0;
-                            ws.load_agent_dir_picker_dirs(&mut picker);
-                            ws.agent_dir_picker = Some(picker);
-                            cx.notify();
-                        }
-                    });
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// Welcome Agent workdir picker keys: Tab changes section, arrows navigate,
-    /// Enter launches with the highlighted directory.
-    fn on_agent_dir_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        cx.stop_propagation();
-        match ev.keystroke.key.as_str() {
-            "escape" => self.cancel_agent_dir_picker(window, cx),
-            "tab" => {
-                if let Some(picker) = self.agent_dir_picker.as_mut() {
-                    if ev.keystroke.modifiers.shift {
-                        picker.focus_prev();
-                    } else {
-                        picker.focus_next();
-                    }
-                    cx.notify();
-                }
-            }
-            "up" => {
-                if let Some(picker) = self.agent_dir_picker.as_mut() {
-                    picker.move_selection(-1);
-                    cx.notify();
-                }
-            }
-            "down" => {
-                if let Some(picker) = self.agent_dir_picker.as_mut() {
-                    picker.move_selection(1);
-                    cx.notify();
-                }
-            }
-            "left" => {
-                if self
-                    .agent_dir_picker
-                    .as_mut()
-                    .and_then(LocalDirPicker::go_focused_parent)
-                    .is_some()
-                {
-                    self.refresh_agent_dir_picker(cx);
-                }
-            }
-            "right" => {
-                let action = self
-                    .agent_dir_picker
-                    .as_mut()
-                    .and_then(LocalDirPicker::open_focused_for_navigation);
-                match action {
-                    Some(LocalDirAction::Open(_)) => self.refresh_agent_dir_picker(cx),
-                    Some(LocalDirAction::Browse) => self.browse_agent_dir_picker(cx),
-                    None => {}
-                }
-            }
-            "enter" => self.confirm_agent_dir_picker(cx),
-            _ => {}
         }
     }
 
@@ -1851,11 +1406,6 @@ impl Workspace {
     fn install_pane(&mut self, id: PaneId, launch: LaunchSpec, cx: &mut Context<Self>) {
         let config = self.config.clone();
         let view = cx.new(|cx| TerminalView::new(cx, config, launch.clone()));
-        // Repaint the status bar when this pane's usage changes (only on change,
-        // not on every terminal frame — that's why TerminalView emits an event
-        // rather than relying on plain `notify`).
-        cx.subscribe(&view, |_ws, _view, _ev: &UsageUpdated, cx| cx.notify())
-            .detach();
         // Repaint workspace when the pane's CWD changes so the explorer follows it.
         cx.subscribe(&view, |_ws, _view, _ev: &CwdChanged, cx| {
             cx.notify();
@@ -1866,7 +1416,7 @@ impl Workspace {
             ws.explorer.update(cx, |explorer, cx| explorer.rebuild(cx));
         })
         .detach();
-        // Agent activity-rail card click → open that file in Quick Look (Diff tab)
+        // Git activity-rail card click → open that file in Quick Look (Diff tab)
         // and record which pane + which file-index was clicked so ↑↓ nav stays
         // scoped to that rail's changed-file list.
         cx.subscribe(&view, move |ws, _view, ev: &OpenInQuickLook, cx| {
@@ -2007,16 +1557,11 @@ impl Workspace {
 
     /// Send `cd <dir>` to a *single* pane, mapping the explorer root to that
     /// pane's namespace. Scoped to one pane (not broadcast to all) so opening a
-    /// folder only redirects the pane the user is focused on — agent panes are
-    /// left untouched (their cwd is self-managed) and other panes keep their own
-    /// directory (面板解耦:同步收敛到目标 pane).
+    /// a folder only redirects the focused pane.
     fn cd_pane_to_root(&self, id: PaneId, root: &ExplorerRoot, cx: &Context<Self>) {
         let Some(spec) = self.pane_specs.get(&id) else {
             return;
         };
-        if spec.agent.is_some() {
-            return;
-        }
         let Some(view) = self.panes.get(&id) else {
             return;
         };
@@ -2298,11 +1843,10 @@ impl Workspace {
 
     /// Launch the profile at `idx` in a new tab, then close the palette.
     fn launch_profile_in_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let reg = crate::agent_host::agent_registry(cx);
         let Some(spec) = self
             .launch_profiles
             .get(idx)
-            .and_then(|p| LaunchSpec::from_profile(p, &reg))
+            .and_then(LaunchSpec::from_profile)
         else {
             return;
         };
@@ -2682,46 +2226,10 @@ impl Workspace {
         }
     }
 
-    /// Accent color for an agent: theme `[agents.<id>]` override → descriptor
-    /// default → muted (shell). Agent-agnostic, resolved through the registry.
-    fn agent_color(&self, agent: Option<&AgentId>, cx: &App) -> tn_config::Color {
-        let t = &self.config.theme;
-        match agent {
-            Some(id) => {
-                let reg = crate::agent_host::agent_registry(cx);
-                t.agents
-                    .accent_for(id.as_str())
-                    .or_else(|| reg.get(id).and_then(|d| d.accent))
-                    .unwrap_or(t.ui.muted)
-            }
-            None => t.ui.muted,
-        }
-    }
-
-    /// Bottom status bar (M4) — the mockup's multi-segment readout: branch ·
-    /// sessions · per-agent context % · … · viewer file·lang ·
-    /// encoding · theme. The per-agent ctx is aggregated across panes (one
-    /// segment per agent present); detailed tokens/cost live in the pane's
-    /// agent header (R2).
     fn render_status_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
         let t = &self.config.theme;
         let ui = &t.ui;
         let mono = SharedString::from(self.config.font().family.clone());
-
-        // Aggregate context % per agent across all panes (first pane per agent id
-        // wins). Agent-agnostic: one segment per distinct agent present, in the
-        // order encountered — no fixed Claude/Codex slots.
-        let mut agent_pcts: Vec<(AgentId, u32)> = Vec::new();
-        for v in self.panes.values() {
-            let v = v.read(cx);
-            if let (Some(id), Some(u)) = (v.agent(), v.usage()) {
-                if !agent_pcts.iter().any(|(a, _)| a == &id) {
-                    let pct = (u.context_frac() * 100.0).round() as u32;
-                    agent_pcts.push((id, pct));
-                }
-            }
-        }
-
         // SHEET 01 `.sb-seg`:仪表读数段 — 全高、px 10、段间 1px h0、hover L1。
         let seg = |children: Vec<AnyElement>| {
             div()
@@ -2795,16 +2303,6 @@ impl Workspace {
                 .child(SharedString::from(session_label))
                 .into_any_element(),
         ]));
-        // per-agent context readouts(活值 = 磷光,SHEET 02)
-        for (id, p) in &agent_pcts {
-            bar = bar.child(seg(vec![div()
-                .text_color(rgb(PH))
-                .child(SharedString::from(format!(
-                    "{} CTX {p}%",
-                    id.as_str().to_ascii_uppercase()
-                )))
-                .into_any_element()]));
-        }
 
         bar = bar.child(div().flex_1());
 
@@ -3366,8 +2864,7 @@ impl Workspace {
 
     /// App menu「打开文件夹」: native folder picker → re-root the explorer tree
     /// **and** `cd` the *focused* pane into the chosen folder. Scoped to the one
-    /// pane the user is on — other panes keep their own directory, and agent panes
-    /// are never `cd`'d (面板解耦:同步收敛到目标 pane).
+    /// pane the user is on.
     fn menu_open_folder(&mut self, cx: &mut Context<Self>) {
         // Target = the pane the user is focused on. Capture it now (sync) so the
         // async picker callback re-roots / cds the right pane.
@@ -4071,7 +3568,6 @@ impl Workspace {
             env: vec![],
             integrate_pwsh: false,
             shell_integration: None,
-            agent: None,
             ssh: Some(cfg),
             cwd: None,
             file_namespace: FileNamespace::Ssh,
@@ -4692,474 +4188,6 @@ impl Workspace {
         )
     }
 
-    fn render_agent_dir_picker(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let picker = self.agent_dir_picker.as_ref()?;
-        let t = &self.config.theme;
-        let ui = &t.ui;
-        let mono = SharedString::from(self.config.font().family.clone());
-        let focused = picker.focus;
-        let selected = picker.launch_cwd().display().to_string();
-        let current = picker.current_label();
-
-        let section_label = |label: &'static str, active: bool| {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(7.))
-                .h(px(24.))
-                .font_family(mono.clone())
-                .text_size(px(crate::style::FS_MICRO))
-                .font_weight(gpui::FontWeight(650.))
-                .text_color(if active { rgb(T0) } else { rgb(T2) })
-                .child(div().w(px(5.)).h(px(5.)).rounded(px(1.)).bg(if active {
-                    rgb(PH)
-                } else {
-                    rgb(T3)
-                }))
-                .child(label)
-        };
-
-        let recent_rows = if picker.recents.is_empty() {
-            div()
-                .flex()
-                .items_center()
-                .h(px(AGENT_DIR_RECENTS_H))
-                .overflow_hidden()
-                .px(px(11.))
-                .text_size(px(crate::style::FS_CAPTION))
-                .text_color(rgb(T2))
-                .child("暂无最近工作目录")
-        } else {
-            let mut list = div().flex().flex_col().gap(px(3.));
-            let start = if focused == LocalDirFocus::Recent {
-                picker.recent_sel.saturating_sub(4)
-            } else {
-                0
-            };
-            for (offset, item) in picker.recents.iter().enumerate().skip(start).take(5) {
-                let i = offset;
-                let is_sel = focused == LocalDirFocus::Recent && picker.recent_sel == i;
-                let path = item.path.clone();
-                let label = item.label.clone();
-                let sub = item.path.display().to_string();
-                list = list.child(
-                    div()
-                        .relative()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .h(px(38.))
-                        .gap(px(9.))
-                        .px(px(11.))
-                        .rounded(px(R_CARD))
-                        .bg(if is_sel {
-                            col(ui.palette_selected)
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .border_1()
-                        .border_color(if is_sel { rgba(PH_DIM) } else { rgba(H0) })
-                        .hover(|s| s.bg(rgb(crate::style::L2)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _e, _w, cx| {
-                                if let Some(picker) = this.agent_dir_picker.as_mut() {
-                                    picker.focus = LocalDirFocus::Recent;
-                                    picker.recent_sel = i;
-                                    picker.current = path.clone();
-                                    picker.selected = path.clone();
-                                }
-                                this.refresh_agent_dir_picker(cx);
-                            }),
-                        )
-                        .child(icon("folder", 14., ui.accent))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.))
-                                .child(
-                                    div()
-                                        .text_size(px(crate::style::FS_CAPTION))
-                                        .font_weight(gpui::FontWeight(620.))
-                                        .text_color(col(ui.foreground))
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .child(SharedString::from(label)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(crate::style::FS_MICRO))
-                                        .text_color(col(ui.muted))
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .child(SharedString::from(sub)),
-                                ),
-                        ),
-                );
-            }
-            list.h(px(AGENT_DIR_RECENTS_H)).overflow_hidden()
-        };
-
-        let mut dir_rows = div()
-            .h(px(AGENT_DIR_LIST_H))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .gap(px(3.));
-        if picker.dirs.is_empty() {
-            dir_rows = dir_rows.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(46.))
-                    .px(px(11.))
-                    .text_size(px(crate::style::FS_CAPTION))
-                    .text_color(rgb(T2))
-                    .child("没有可进入的子目录"),
-            );
-        } else {
-            let start = if focused == LocalDirFocus::Directories {
-                picker.dir_sel.saturating_sub(6)
-            } else {
-                0
-            };
-            for (offset, item) in picker.dirs.iter().enumerate().skip(start).take(7) {
-                let i = offset;
-                let is_sel = focused == LocalDirFocus::Directories && picker.dir_sel == i;
-                let path = item.path.clone();
-                let name = item.name.clone();
-                let is_git = item.is_git;
-                let is_drive = item.is_drive;
-                dir_rows = dir_rows.child(
-                    div()
-                        .relative()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .h(px(34.))
-                        .gap(px(9.))
-                        .px(px(11.))
-                        .rounded(px(R_CARD))
-                        .bg(if is_sel {
-                            col(ui.palette_selected)
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .border_1()
-                        .border_color(if is_sel { rgba(PH_DIM) } else { rgba(H0) })
-                        .hover(|s| s.bg(rgb(crate::style::L2)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _e, _w, cx| {
-                                if let Some(picker) = this.agent_dir_picker.as_mut() {
-                                    picker.focus = LocalDirFocus::Directories;
-                                    picker.dir_sel = i;
-                                    picker.current = path.clone();
-                                    picker.selected = path.clone();
-                                }
-                                this.refresh_agent_dir_picker(cx);
-                            }),
-                        )
-                        .child(icon("folder", 14., ui.accent_alt))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .text_size(px(crate::style::FS_CAPTION))
-                                .font_weight(gpui::FontWeight(600.))
-                                .text_color(col(ui.foreground))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(SharedString::from(name)),
-                        )
-                        .when(is_git, |d| {
-                            d.child(
-                                div()
-                                    .px(px(7.))
-                                    .py(px(1.))
-                                    .rounded(px(R_CHIP))
-                                    .border_1()
-                                    .border_color(cola(t.ansi.yellow, 0.35))
-                                    .text_size(px(crate::style::FS_MICRO))
-                                    .text_color(col(t.ansi.yellow))
-                                    .child("git"),
-                            )
-                        })
-                        .when(is_drive, |d| {
-                            d.child(
-                                div()
-                                    .px(px(7.))
-                                    .py(px(1.))
-                                    .rounded(px(R_CHIP))
-                                    .border_1()
-                                    .border_color(cola(ui.accent_alt, 0.35))
-                                    .text_size(px(crate::style::FS_MICRO))
-                                    .text_color(col(ui.accent_alt))
-                                    .child("盘符"),
-                            )
-                        }),
-                );
-            }
-        }
-
-        let browse_active = focused == LocalDirFocus::Browse;
-        let browse = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.))
-            .h(px(44.))
-            .px(px(12.))
-            .rounded(px(R_CARD))
-            .border_1()
-            .border_color(if browse_active {
-                rgba(PH_DIM)
-            } else {
-                rgba(H1)
-            })
-            .bg(if browse_active {
-                col(ui.palette_selected)
-            } else {
-                rgb(crate::style::L1)
-            })
-            .hover(|s| s.bg(rgb(crate::style::L2)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _e, _w, cx| {
-                    if let Some(picker) = this.agent_dir_picker.as_mut() {
-                        picker.focus = LocalDirFocus::Browse;
-                    }
-                    this.browse_agent_dir_picker(cx);
-                }),
-            )
-            .child(icon("external", 14., ui.accent))
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(px(crate::style::FS_CAPTION))
-                    .font_weight(gpui::FontWeight(620.))
-                    .text_color(col(ui.foreground))
-                    .child("浏览本地文件夹"),
-            )
-            .child(
-                div()
-                    .text_size(px(crate::style::FS_MICRO))
-                    .text_color(col(ui.muted))
-                    .child("→"),
-            );
-
-        let panel = shadowed(
-            div()
-                .flex()
-                .flex_col()
-                .w(px(680.))
-                .h(px(AGENT_DIR_PANEL_H))
-                .max_w(relative(0.92))
-                .rounded(px(R_PANEL))
-                .overflow_hidden()
-                .border_1()
-                .border_color(rgba(H2))
-                .bg(col(ui.palette_bg))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.))
-                        .h(px(38.))
-                        .px(px(14.))
-                        .flex_none()
-                        .bg(col(ui.palette_selected))
-                        .border_b(px(1.))
-                        .border_color(rgba(H1))
-                        .font_family(mono.clone())
-                        .child(icon("folder", 14., ui.accent))
-                        .child(
-                            div()
-                                .text_size(px(crate::style::FS_CAPTION))
-                                .font_weight(gpui::FontWeight(650.))
-                                .text_color(rgb(T0))
-                                .child(SharedString::from(format!(
-                                    "{} 工作目录",
-                                    picker.agent_name
-                                ))),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .text_size(px(crate::style::FS_MICRO))
-                                .text_color(rgb(T2))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(SharedString::from(selected.clone())),
-                        ),
-                )
-                .child(
-                    div()
-                        .p(px(12.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .h(px(428.))
-                        .child(
-                            div()
-                                .px(px(11.))
-                                .py(px(9.))
-                                .rounded(px(R_CARD))
-                                .border_1()
-                                .border_color(rgba(H1))
-                                .bg(rgb(crate::style::L0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .child(
-                                    div()
-                                        .text_size(px(crate::style::FS_MICRO))
-                                        .font_family(mono.clone())
-                                        .text_color(rgb(T2))
-                                        .child("当前工作目录"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(crate::style::FS_CAPTION))
-                                        .text_color(col(ui.foreground))
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .child(SharedString::from(selected)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(10.))
-                                .child(
-                                    div()
-                                        .w(px(260.))
-                                        .flex_none()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(5.))
-                                        .child(section_label(
-                                            "最近工作目录",
-                                            focused == LocalDirFocus::Recent,
-                                        ))
-                                        .child(recent_rows),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(5.))
-                                        .child(section_label(
-                                            "当前目录",
-                                            focused == LocalDirFocus::Directories,
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_size(px(crate::style::FS_MICRO))
-                                                .text_color(col(ui.muted))
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .child(SharedString::from(current)),
-                                        )
-                                        .child(dir_rows),
-                                ),
-                        )
-                        .child(section_label("浏览", browse_active))
-                        .child(browse),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.))
-                        .h(px(42.))
-                        .px(px(14.))
-                        .flex_none()
-                        .border_t(px(1.))
-                        .border_color(rgba(H1))
-                        .font_family(mono.clone())
-                        .text_size(px(crate::style::FS_MICRO))
-                        .text_color(rgb(T2))
-                        .child(crate::style::kbd("Tab", mono.clone()))
-                        .child(div().child("焦点"))
-                        .child(crate::style::kbd("↑↓", mono.clone()))
-                        .child(div().child("选择"))
-                        .child(crate::style::kbd("←", mono.clone()))
-                        .child(div().child("上级"))
-                        .child(crate::style::kbd("→", mono.clone()))
-                        .child(div().child("进入"))
-                        .child(crate::style::kbd("Enter", mono.clone()))
-                        .child(div().child("启动"))
-                        .child(div().flex_1())
-                        .child(crate::style::btn("取消").on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _e, w, cx| {
-                                this.cancel_agent_dir_picker(w, cx);
-                            }),
-                        ))
-                        .child(crate::style::btn_primary("启动").on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _e, _w, cx| {
-                                this.confirm_agent_dir_picker(cx);
-                            }),
-                        )),
-                ),
-            shadow_float(),
-        );
-
-        let pl = if self.explorer_open {
-            self.explorer_width + 23.
-        } else {
-            12.
-        };
-
-        Some(
-            div()
-                .absolute()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .pl(px(pl))
-                .pr(px(12.))
-                .bg(rgba(SCRIM))
-                .track_focus(&self.agent_dir_focus)
-                .on_key_down(cx.listener(Self::on_agent_dir_key))
-                .on_scroll_wheel(cx.listener(|_t, _e: &gpui::ScrollWheelEvent, _w, cx| {
-                    cx.stop_propagation();
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _e, w, cx| {
-                        this.cancel_agent_dir_picker(w, cx);
-                    }),
-                )
-                .child(
-                    div()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _e, w, cx| {
-                                cx.stop_propagation();
-                                this.agent_dir_focus.focus(w);
-                                cx.notify();
-                            }),
-                        )
-                        .child(panel),
-                ),
-        )
-    }
-
-    /// The command-palette overlay (M4), or `None` when closed: a dim scrim +
     /// a centered Calm Glass panel (query line + launchable profile rows).
     fn render_palette(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         if !self.palette_open {
@@ -5252,10 +4280,9 @@ impl Workspace {
                     })),
             );
 
-        let reg = crate::agent_host::agent_registry(cx);
         let row_divs = rows.iter().enumerate().map(|(i, row)| {
             let is_sel = i == sel;
-            let card = row_card(t, &self.launch_profiles, row, &reg); // identity = tiles/.dot
+            let card = row_card(t, &self.launch_profiles, row); // identity = tiles/.dot
                                                                       // Faint mono meta: a profile's command, or the WSL/SSH card's sub-label.
             let meta = match row {
                 LaunchRow::Profile(pi) => self.launch_profiles[*pi]
@@ -5492,11 +4519,10 @@ impl Workspace {
             return;
         };
         let launch = |this: &mut Self, idx: usize, window: &mut Window, cx: &mut Context<Self>| {
-            let reg = crate::agent_host::agent_registry(cx);
             if let Some(spec) = this
                 .launch_profiles
                 .get(idx)
-                .and_then(|p| LaunchSpec::from_profile(p, &reg))
+                .and_then(LaunchSpec::from_profile)
             {
                 this.split_launcher_open = false;
                 this.split_wsl = false;
@@ -5620,10 +4646,9 @@ impl Workspace {
         // profile 行(聚合:profiles + WSL 卡 + SSH;WSL 下钻换成发行版)。
         let rows = self.split_rows();
         let sel = self.split_sel.min(rows.len().saturating_sub(1));
-        let reg = crate::agent_host::agent_registry(cx);
         let row_divs = rows.iter().enumerate().map(|(i, row)| {
             let is_sel = i == sel;
-            let card = row_card(t, &self.launch_profiles, row, &reg);
+            let card = row_card(t, &self.launch_profiles, row);
             // `.prow`:选中 = L4 + 左 2px 磷光脊(浮层家族统一语法)
             div()
                 .flex()
@@ -6068,47 +5093,18 @@ impl Workspace {
         )
     }
 
-    // ════════════════════════════════════════════════════════════════════
-    // 添加/编辑 Agent overlay — the in-app agent editor (no more hand-editing
-    // config.toml `[[agents]]`). A config-level (generic) agent: it appears in
-    // the launchpad / header / capability slots, hosts a terminal + activity
-    // rail, but has **no usage telemetry** (that needs a built-in/external
-    // adapter — we don't fake a usage ring for it).
-    // ════════════════════════════════════════════════════════════════════
-
-    /// The agent editor's **name** field is the active IME target (Chinese names).
-    fn agent_name_is_ime_target(&self) -> bool {
-        self.agent_form_open && self.agent_form_field == AgentField::Name
-    }
-
     /// Whether *some* overlay text field currently accepts IME composition.
     fn ime_target_active(&self) -> bool {
-        self.agent_name_is_ime_target() || self.ssh_rename.is_some()
+        self.ssh_rename.is_some()
     }
 
-    /// The IME preedit buffer for whichever field is composing (agent name / SSH rename).
     fn active_ime_marked(&self) -> Option<&str> {
-        if self.agent_name_is_ime_target() {
-            self.agent_form_marked.as_deref()
-        } else {
             self.ssh_rename_marked.as_deref()
-        }
     }
 
-    /// Wire the welcome launchpad's events to the workspace. Shared by `new()` and
-    /// [`reload_agents`](Self::reload_agents) (which recreates the launchpad after a
-    /// config change) so both attach the identical set of subscriptions.
     fn subscribe_welcome(welcome: &Entity<WelcomeView>, cx: &mut Context<Self>) {
         cx.subscribe(welcome, |ws, _welcome, ev: &LaunchRequested, cx| {
-            if ws
-                .launch_profiles
-                .get(ev.0)
-                .is_some_and(crate::welcome::is_agent_profile)
-            {
-                ws.open_agent_dir_picker(ev.0, cx);
-            } else {
                 ws.launch_in_active_tab(ev.0, cx);
-            }
             cx.notify();
         })
         .detach();
@@ -6127,907 +5123,8 @@ impl Workspace {
             },
         )
         .detach();
-        cx.subscribe(
-            welcome,
-            |ws, _welcome, _ev: &crate::welcome::AddAgentRequested, cx| {
-                ws.open_add_agent(cx);
-            },
-        )
-        .detach();
-        cx.subscribe(
-            welcome,
-            |ws, _welcome, ev: &crate::welcome::EditAgentRequested, cx| {
-                ws.open_edit_agent(ev.0, cx);
-            },
-        )
-        .detach();
-        cx.subscribe(
-            welcome,
-            |ws, _welcome, ev: &crate::welcome::DeleteAgentRequested, cx| {
-                ws.delete_agent(ev.0, cx);
-            },
-        )
-        .detach();
     }
 
-    /// Open the editor to **add** a new agent (empty draft, Ink cursor on).
-    fn open_add_agent(&mut self, cx: &mut Context<Self>) {
-        self.agent_form = AgentForm {
-            name: String::new(),
-            command: String::new(),
-            accent_idx: 0,
-            manages_cursor: true,
-            sidecar: String::new(),
-            networked: false,
-        };
-        self.agent_form_field = AgentField::Name;
-        self.agent_form_marked = None;
-        self.agent_form_edit = None;
-        self.agent_form_open = true;
-        self.agent_form_needs_focus = true;
-        cx.notify();
-    }
-
-    /// Open the editor to **edit** the agent launched by `launch_profiles[idx]`,
-    /// prefilling the draft from its profile + `[[agents]]` manifest.
-    fn open_edit_agent(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(p) = self.launch_profiles.get(idx).cloned() else {
-            return;
-        };
-        let id = p
-            .agent
-            .clone()
-            .or_else(|| p.command.clone())
-            .unwrap_or_default();
-        let manifest = self
-            .config
-            .config
-            .agents
-            .iter()
-            .find(|a| a.id == id)
-            .cloned();
-        let accent = p
-            .accent
-            .or_else(|| manifest.as_ref().and_then(|m| m.accent));
-        let accent_idx = accent
-            .and_then(|c| {
-                tn_config::ACCENT_SWATCHES
-                    .iter()
-                    .position(|(_, sc)| *sc == c)
-            })
-            .unwrap_or(0);
-        let manages = manifest
-            .as_ref()
-            .map(|m| m.manages_own_cursor)
-            .unwrap_or(true);
-        let label = manifest
-            .as_ref()
-            .and_then(|m| m.label.clone())
-            .unwrap_or_else(|| p.name.clone());
-        let sidecar = manifest
-            .as_ref()
-            .and_then(|m| m.sidecar.clone())
-            .unwrap_or_default();
-        let networked = manifest.as_ref().map(|m| m.allow_network).unwrap_or(false);
-        self.agent_form = AgentForm {
-            name: label,
-            command: p.command.clone().unwrap_or_default(),
-            accent_idx,
-            manages_cursor: manages,
-            sidecar,
-            networked,
-        };
-        self.agent_form_field = AgentField::Name;
-        self.agent_form_marked = None;
-        self.agent_form_edit = Some(AgentEdit {
-            old_id: id,
-            old_profile_name: p.name.clone(),
-        });
-        self.agent_form_open = true;
-        self.agent_form_needs_focus = true;
-        cx.notify();
-    }
-
-    fn close_agent_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.agent_form_open = false;
-        self.agent_form_marked = None;
-        self.agent_form_edit = None;
-        self.refocus_active(window, cx);
-        cx.notify();
-    }
-
-    /// Persist a delete: drop the `[[agents]]` manifest by id + the matching
-    /// `[[profiles]]` block (comment-preserving, in tn-config).
-    fn remove_agent_persisted(&self, id: &str, profile_name: &str) {
-        if let Err(e) = tn_config::remove_agent(id) {
-            tracing::error!(error = %e, id, "remove agent manifest failed");
-        }
-        let old_profile = tn_config::Profile {
-            name: profile_name.to_string(),
-            kind: tn_config::ProfileKind::Agent,
-            command: None,
-            args: Vec::new(),
-            cwd: None,
-            distro: None,
-            host: None,
-            user: None,
-            agent: None,
-            accent: None,
-            glyph: None,
-        };
-        if let Err(e) = tn_config::remove_profile(&old_profile) {
-            tracing::error!(error = %e, "remove agent profile failed");
-        }
-    }
-
-    /// Validate + persist the draft (write `[[agents]]` + `[[profiles]]`,
-    /// replacing the old blocks when editing), then re-register the registry +
-    /// refresh the launchpad so the tile appears immediately (no restart).
-    fn save_agent_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.agent_form.name.trim().to_string();
-        let command = self.agent_form.command.trim().to_string();
-        if name.is_empty() || command.is_empty() {
-            return; // both required (the 保存 button is dimmed; this is the belt)
-        }
-        let accent = self.agent_form.accent();
-        let manages = self.agent_form.manages_cursor;
-
-        // id: reuse when editing; else slugify (name → command first word), deduped.
-        let id = if let Some(edit) = &self.agent_form_edit {
-            edit.old_id.clone()
-        } else {
-            let existing: std::collections::HashSet<String> = self
-                .config
-                .config
-                .agents
-                .iter()
-                .map(|a| a.id.clone())
-                .collect();
-            let base = first_nonempty_slug(&[
-                name.as_str(),
-                command.split_whitespace().next().unwrap_or(""),
-            ]);
-            unique_agent_id(&base, &existing)
-        };
-        let alias = command
-            .split_whitespace()
-            .next()
-            .unwrap_or(command.as_str())
-            .to_string();
-        // Advanced: a telemetry sidecar unlocks the usage ring + realtime chips
-        // (otherwise the agent is generic = terminal + git rail, no telemetry —
-        // honest, not a stub). A networked sidecar goes behind the confirm card
-        // (`remote_daemon` runtime + `allow_network`); a local one spawns directly.
-        let sidecar = {
-            let s = self.agent_form.sidecar.trim();
-            (!s.is_empty()).then(|| s.to_string())
-        };
-        let networked = sidecar.is_some() && self.agent_form.networked;
-        let capabilities = if sidecar.is_some() {
-            vec!["usage".to_string()] // ungated chips (status/transcript/permission) show from data
-        } else {
-            Vec::new()
-        };
-        // `runtime_support` is where the **agent itself** runs — always PTY for an
-        // editor-made agent (it has a command). The sidecar's networkiness rides on
-        // `allow_network` alone; putting it in runtime_support would make the agent
-        // look non-PTY → the launcher would refuse it → fall back to a plain shell.
-        let runtime_support: Vec<String> = Vec::new();
-        let manifest = tn_config::AgentManifest {
-            id: id.clone(),
-            label: Some(name.clone()),
-            short: Some(short_name(&name)),
-            aliases: vec![alias],
-            accent: Some(accent),
-            glyph: Some("spark".into()),
-            manages_own_cursor: manages,
-            capabilities,
-            runtime_support,
-            allow_network: networked,
-            sidecar,
-        };
-        let profile = tn_config::Profile {
-            name: name.clone(),
-            kind: tn_config::ProfileKind::Agent,
-            command: Some(command),
-            args: Vec::new(),
-            cwd: None,
-            distro: None,
-            host: None,
-            user: None,
-            agent: Some(id.clone()),
-            accent: Some(accent),
-            glyph: Some("spark".into()),
-        };
-
-        // Editing → remove the old blocks first (id may be unchanged; remove +
-        // re-append keeps a single entry, comments preserved).
-        if let Some(edit) = self.agent_form_edit.clone() {
-            self.remove_agent_persisted(&edit.old_id, &edit.old_profile_name);
-        }
-        if let Err(e) = tn_config::append_agent(&manifest) {
-            tracing::error!(error = %e, "save_agent_form: append agent failed");
-        }
-        if let Err(e) = tn_config::append_profile(&profile) {
-            tracing::error!(error = %e, "save_agent_form: append profile failed");
-        }
-
-        self.agent_form_open = false;
-        self.agent_form_marked = None;
-        self.agent_form_edit = None;
-        self.reload_agents(cx);
-        self.refocus_active(window, cx);
-    }
-
-    /// Delete the custom agent launched by `launch_profiles[idx]` (welcome tile ✕).
-    fn delete_agent(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(p) = self.launch_profiles.get(idx).cloned() else {
-            return;
-        };
-        let id = p
-            .agent
-            .clone()
-            .or_else(|| p.command.clone())
-            .unwrap_or_default();
-        self.remove_agent_persisted(&id, &p.name);
-        if self.agent_form_open {
-            self.agent_form_open = false;
-            self.agent_form_edit = None;
-            self.agent_form_marked = None;
-        }
-        self.reload_agents(cx);
-    }
-
-    /// Delete the agent currently open in the editor (the 删除 button).
-    fn delete_current_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(edit) = self.agent_form_edit.clone() else {
-            return;
-        };
-        self.remove_agent_persisted(&edit.old_id, &edit.old_profile_name);
-        self.agent_form_open = false;
-        self.agent_form_edit = None;
-        self.agent_form_marked = None;
-        self.reload_agents(cx);
-        self.refocus_active(window, cx);
-    }
-
-    /// Reload config from disk, rebuild the agent registry global, and recreate
-    /// the welcome launchpad (re-subscribing) so a just-added/edited/deleted
-    /// agent shows immediately — no restart.
-    fn reload_agents(&mut self, cx: &mut Context<Self>) {
-        self.config = Arc::new(tn_config::load());
-        // Same build path as startup: a claude/codex-commanded manifest gets the
-        // built-in usage parser (real ring, user's color), else a generic agent.
-        let registry = crate::agent_host::build_registry(&self.config);
-        cx.set_global(crate::agent_host::AgentHost(registry));
-        self.launch_profiles = discover_profiles(&self.config);
-        let welcome =
-            cx.new(|cx| WelcomeView::new(cx, self.config.clone(), self.launch_profiles.clone()));
-        Self::subscribe_welcome(&welcome, cx);
-        self.welcome = welcome;
-        cx.notify();
-    }
-
-    fn on_agent_form_key(
-        &mut self,
-        ev: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let key = ev.keystroke.key.as_str();
-        // Printable ASCII (no modifiers, no IME CJK slip-through). Chinese in the
-        // name field arrives via the IME path (EntityInputHandler), not here.
-        let printable = |ev: &KeyDownEvent| -> Option<String> {
-            ev.keystroke
-                .key_char
-                .as_ref()
-                .filter(|c| {
-                    !ev.keystroke.modifiers.control
-                        && !ev.keystroke.modifiers.alt
-                        && !ev.keystroke.modifiers.platform
-                        && c.chars().all(|ch| ch.is_ascii_graphic() || ch == ' ')
-                })
-                .cloned()
-        };
-        match key {
-            "escape" => self.close_agent_form(window, cx),
-            "tab" => {
-                // Cycle Name → Command → Sidecar → Name (Sidecar is the advanced field).
-                self.agent_form_field = match self.agent_form_field {
-                    AgentField::Name => AgentField::Command,
-                    AgentField::Command => AgentField::Sidecar,
-                    AgentField::Sidecar => AgentField::Name,
-                };
-                self.agent_form_marked = None;
-                cx.notify();
-            }
-            "enter" => self.save_agent_form(window, cx),
-            "backspace" => {
-                // Delete the IME preedit first (name field), else the field text.
-                if self.agent_form_field == AgentField::Name
-                    && self.agent_form_marked.take().is_some()
-                {
-                    cx.notify();
-                } else {
-                    match self.agent_form_field {
-                        AgentField::Name => {
-                            self.agent_form.name.pop();
-                        }
-                        AgentField::Command => {
-                            self.agent_form.command.pop();
-                        }
-                        AgentField::Sidecar => {
-                            self.agent_form.sidecar.pop();
-                        }
-                    }
-                    cx.notify();
-                }
-            }
-            _ => {
-                if let Some(c) = printable(ev) {
-                    match self.agent_form_field {
-                        AgentField::Name => self.agent_form.name.push_str(&c),
-                        AgentField::Command => self.agent_form.command.push_str(&c),
-                        AgentField::Sidecar => self.agent_form.sidecar.push_str(&c),
-                    }
-                    cx.notify();
-                }
-            }
-        }
-        cx.stop_propagation();
-    }
-
-    /// A labeled text input row of the agent editor; clicking focuses that field.
-    /// The active field shows the caret (+ IME preedit, accent-colored, for the
-    /// name field).
-    fn agent_field_row(
-        &self,
-        label: &str,
-        value: String,
-        marked: String,
-        placeholder: &str,
-        field: AgentField,
-        ime: bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let ui = &self.config.theme.ui;
-        let accent = self.agent_form.accent();
-        let active = self.agent_form_field == field;
-        let mono = SharedString::from(self.config.font().family.clone());
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.))
-            .px(px(14.))
-            .py(px(11.))
-            .rounded(px(R_CARD))
-            .bg(col(ui.surface_1)) // 输入井:L1(比 L3 浮板深一档,不透明)
-            .border_1()
-            .border_color(if active { rgba(PH_DIM) } else { rgba(H1) })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _e, w, cx| {
-                    cx.stop_propagation();
-                    this.agent_form_field = field;
-                    this.agent_form_marked = None;
-                    this.agent_form_focus.focus(w);
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .w(px(52.))
-                    .flex_none()
-                    .text_size(px(crate::style::FS_CAPTION))
-                    .text_color(col(ui.muted))
-                    .child(SharedString::from(label.to_string())),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .overflow_hidden()
-                    .font_family(mono)
-                    .text_size(px(13.5))
-                    .when(!value.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .text_color(col(ui.foreground))
-                                .child(SharedString::from(value.clone())),
-                        )
-                    })
-                    .when(active && ime && !marked.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .text_color(col(accent))
-                                .child(SharedString::from(marked.clone())),
-                        )
-                    })
-                    .when(active, |d| {
-                        d.child(
-                            div()
-                                .text_color(col(ui.muted))
-                                .child(SharedString::from("▏")),
-                        )
-                    })
-                    .when(value.is_empty() && marked.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .ml(px(2.))
-                                .text_color(col(ui.muted))
-                                .child(SharedString::from(placeholder.to_string())),
-                        )
-                    }),
-            )
-    }
-
-    /// The 添加/编辑 Agent overlay, or `None` when closed: a dim scrim + a centered
-    /// Calm Glass panel (name / command inputs · color swatches · Ink-cursor
-    /// toggle · live preview · 取消/删除/保存).
-    fn render_agent_form(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        if !self.agent_form_open {
-            return None;
-        }
-        let t = &self.config.theme;
-        let ui = &t.ui;
-        let editing = self.agent_form_edit.is_some();
-        let accent = self.agent_form.accent();
-        let name = self.agent_form.name.clone();
-        let name_marked = self.agent_form_marked.clone().unwrap_or_default();
-        let command = self.agent_form.command.clone();
-        let can_save = !name.trim().is_empty() && !command.trim().is_empty();
-        let title = if editing {
-            "编辑 Agent"
-        } else {
-            "添加 Agent"
-        };
-
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.))
-            .px(px(16.))
-            .pt(px(15.))
-            .pb(px(3.))
-            .child(
-                div()
-                    .w(px(28.))
-                    .h(px(28.))
-                    .rounded(px(8.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(cola(accent, 0.16))
-                    .child(icon("spark", 17., accent)),
-            )
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(gpui::FontWeight(680.))
-                    .text_color(col(ui.foreground))
-                    .child(SharedString::from(title)),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .text_size(px(crate::style::FS_MICRO))
-                    .text_color(col(ui.muted))
-                    .child(SharedString::from("配置即数据 · 终端托管")),
-            );
-
-        let fields = div()
-            .flex()
-            .flex_col()
-            .gap(px(9.))
-            .px(px(16.))
-            .py(px(8.))
-            .child(self.agent_field_row(
-                "名称",
-                name.clone(),
-                name_marked,
-                "例:Gemini CLI",
-                AgentField::Name,
-                true,
-                cx,
-            ))
-            .child(self.agent_field_row(
-                "命令",
-                command.clone(),
-                String::new(),
-                "例:gemini",
-                AgentField::Command,
-                false,
-                cx,
-            ))
-            .child(
-                div()
-                    .text_size(px(crate::style::FS_MICRO))
-                    .text_color(col(ui.muted))
-                    .pl(px(2.))
-                    .child(SharedString::from(
-                        "命令首词也用于「在 shell 里敲它自动切 Agent 态」。命令是 claude / codex 时自动显示用量。",
-                    )),
-            );
-
-        // Color swatches (curated presets; the selected one is ringed).
-        let mut swatches = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(9.))
-            .flex_wrap();
-        for (i, (_, c)) in tn_config::ACCENT_SWATCHES.iter().enumerate() {
-            let sel = self.agent_form.accent_idx == i;
-            let c = *c;
-            swatches = swatches.child(
-                div()
-                    .w(px(24.))
-                    .h(px(24.))
-                    .rounded(px(999.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .border_2()
-                    .border_color(if sel {
-                        col(ui.foreground)
-                    } else {
-                        cola(c, 0.0)
-                    })
-                    .child(div().w(px(15.)).h(px(15.)).rounded(px(999.)).bg(col(c)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _e, _w, cx| {
-                            cx.stop_propagation();
-                            this.agent_form.accent_idx = i;
-                            cx.notify();
-                        }),
-                    ),
-            );
-        }
-        let color_row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(12.))
-            .px(px(16.))
-            .py(px(6.))
-            .child(
-                div()
-                    .w(px(52.))
-                    .flex_none()
-                    .text_size(px(crate::style::FS_CAPTION))
-                    .text_color(col(ui.muted))
-                    .child(SharedString::from("颜色")),
-            )
-            .child(swatches);
-
-        // Ink-cursor toggle.
-        let on = self.agent_form.manages_cursor;
-        let toggle = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.))
-            .px(px(16.))
-            .py(px(6.))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _e, _w, cx| {
-                    cx.stop_propagation();
-                    this.agent_form.manages_cursor = !this.agent_form.manages_cursor;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .w(px(18.))
-                    .h(px(18.))
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(if on {
-                        cola(accent, 0.9)
-                    } else {
-                        col(ui.surface_2).into()
-                    })
-                    .border_1()
-                    .border_color(if on { cola(accent, 0.9) } else { rgba(H1) })
-                    .when(on, |d| d.child(icon("check", 13., ui.chrome_bg))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(col(ui.foreground))
-                            .child(SharedString::from("由 Agent 自绘光标(Ink TUI)")),
-                    )
-                    .child(div().text_size(px(crate::style::FS_MICRO)).text_color(col(ui.muted)).child(
-                        SharedString::from("Claude/Gemini 等 TUI 自管光标;关掉则终端画块光标"),
-                    )),
-            );
-
-        // ── 高级(可选)· 遥测 sidecar — unlocks the usage ring + realtime chips
-        // without a built-in adapter. A networked sidecar gets the confirm gate.
-        let has_sidecar = !self.agent_form.sidecar.trim().is_empty();
-        let net_on = self.agent_form.networked;
-        let advanced = div()
-            .flex()
-            .flex_col()
-            .gap(px(7.))
-            .child(div().h(px(1.)).bg(rgba(H1)).mx(px(16.)).mt(px(4.)))
-            .child(
-                div().px(px(16.)).pt(px(3.)).child(
-                    div()
-                        .text_size(px(crate::style::FS_MICRO))
-                        .font_weight(gpui::FontWeight(600.))
-                        .text_color(col(ui.muted))
-                        .child(SharedString::from("高级(可选)· 用量遥测 — 不懂就留空")),
-                ),
-            )
-            .child(div().px(px(16.)).child(self.agent_field_row(
-                "遥测程序",
-                self.agent_form.sidecar.clone(),
-                String::new(),
-                "留空即可(claude/codex 已自动显示用量)",
-                AgentField::Sidecar,
-                false,
-                cx,
-            )))
-            .child(
-                div()
-                    .px(px(16.))
-                    .text_size(px(crate::style::FS_MICRO))
-                    .text_color(col(ui.muted))
-                    .child(SharedString::from(
-                        "开发者选项:一个会往屏幕输出 JSON 用量数据的伴随程序,Tn 据此显示用量环/状态。\
-                         你大概率不需要它 —— 命令是 claude / codex 时用量会自动出。",
-                    )),
-            )
-            .when(has_sidecar, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.))
-                        .px(px(16.))
-                        .py(px(4.))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _e, _w, cx| {
-                                cx.stop_propagation();
-                                this.agent_form.networked = !this.agent_form.networked;
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .w(px(18.))
-                                .h(px(18.))
-                                .rounded(px(5.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(if net_on {
-                                    cola(accent, 0.9)
-                                } else {
-                                    col(ui.surface_2).into()
-                                })
-                                .border_1()
-                                .border_color(if net_on {
-                                    cola(accent, 0.9)
-                                } else {
-                                    rgba(H1)
-                                })
-                                .when(net_on, |d| d.child(icon("check", 13., ui.chrome_bg))),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .text_color(col(ui.foreground))
-                                        .child(SharedString::from("联网 sidecar(连接前需确认)")),
-                                )
-                                .child(div().text_size(px(crate::style::FS_MICRO)).text_color(col(ui.muted)).child(
-                                    SharedString::from("默认拒绝;勾选后启动弹确认卡,允许才连"),
-                                )),
-                        ),
-                )
-            });
-
-        // Live preview chip.
-        let preview_name = if name.trim().is_empty() {
-            "未命名 Agent".to_string()
-        } else {
-            name.clone()
-        };
-        let preview = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.))
-            .px(px(16.))
-            .py(px(6.))
-            .child(
-                div()
-                    .w(px(52.))
-                    .flex_none()
-                    .text_size(px(crate::style::FS_CAPTION))
-                    .text_color(col(ui.muted))
-                    .child(SharedString::from("预览")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(R_CARD))
-                    .bg(col(ui.surface_2)) // L2 卡片
-                    .border_1()
-                    .border_color(cola(accent, 0.3))
-                    .child(
-                        div()
-                            .w(px(22.))
-                            .h(px(22.))
-                            .rounded(px(5.)) // SHEET 02 `.amark` r5
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(cola(accent, 0.16))
-                            .child(icon("spark", 14., accent)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(gpui::FontWeight(620.))
-                            .text_color(col(ui.foreground))
-                            .child(SharedString::from(preview_name)),
-                    ),
-            );
-
-        // Buttons: [spacer] (删除) 取消 保存/添加.
-        let red = t.ansi.red;
-        let cancel_btn = crate::style::btn("取消").on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _e, w, cx| {
-                cx.stop_propagation();
-                this.close_agent_form(w, cx);
-            }),
-        );
-        let save_btn = if can_save {
-            crate::style::btn_primary(if editing { "保存" } else { "添加" })
-        } else {
-            crate::style::btn(if editing { "保存" } else { "添加" })
-        }
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _e, w, cx| {
-                cx.stop_propagation();
-                this.save_agent_form(w, cx);
-            }),
-        );
-        let mut buttons = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.))
-            .px(px(16.))
-            .pt(px(8.))
-            .pb(px(14.))
-            .child(div().flex_1());
-        let _ = red;
-        if editing {
-            buttons = buttons.child(crate::style::btn_danger("删除").on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _e, w, cx| {
-                    cx.stop_propagation();
-                    this.delete_current_agent(w, cx);
-                }),
-            ));
-        }
-        buttons = buttons.child(cancel_btn).child(save_btn);
-
-        let ime_focus = self.agent_form_focus.clone();
-        let ime_entity = cx.entity();
-        let name_field_active = self.agent_form_field == AgentField::Name;
-
-        let panel = shadowed(
-            div()
-                .relative()
-                .flex()
-                .flex_col()
-                .w(px(460.))
-                .max_w(relative(0.92))
-                .max_h(relative(0.9))
-                .rounded(px(R_PANEL))
-                .overflow_hidden()
-                .border_1()
-                .border_color(rgba(H2))
-                .bg(col(ui.palette_bg)) // L3 不透明浮板
-                .child(header)
-                .child(fields)
-                .child(color_row)
-                .child(toggle)
-                .child(advanced)
-                .child(preview)
-                .child(div().h(px(1.)).bg(rgba(H1)))
-                .child(buttons)
-                .when(name_field_active, |d| {
-                    d.child(
-                        canvas(
-                            |_bounds, _window, _cx| {},
-                            move |bounds, _state, window, cx| {
-                                window.handle_input(
-                                    &ime_focus,
-                                    ElementInputHandler::new(bounds, ime_entity.clone()),
-                                    cx,
-                                );
-                            },
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
-                }),
-            shadow_float(),
-        );
-
-        let pl = if self.explorer_open {
-            self.explorer_width + 23.
-        } else {
-            12.
-        };
-
-        Some(
-            div()
-                .absolute()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .pl(px(pl))
-                .pr(px(12.))
-                .bg(rgba(SCRIM))
-                .track_focus(&self.agent_form_focus)
-                .on_key_down(cx.listener(Self::on_agent_form_key))
-                // 浮层 scrim 统一吞滚轮(BUG发现 #5 同类)。
-                .on_scroll_wheel(cx.listener(|_t, _e: &gpui::ScrollWheelEvent, _w, cx| {
-                    cx.stop_propagation();
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _e, w, cx| {
-                        this.close_agent_form(w, cx);
-                    }),
-                )
-                .child(
-                    div()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _e, w, cx| {
-                                cx.stop_propagation();
-                                this.agent_form_focus.focus(w);
-                                cx.notify();
-                            }),
-                        )
-                        .child(panel),
-                ),
-        )
-    }
 }
 
 impl EntityInputHandler for Workspace {
@@ -7078,11 +5175,7 @@ impl EntityInputHandler for Workspace {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.agent_name_is_ime_target() {
-            self.agent_form_marked = None;
-        } else {
             self.ssh_rename_marked = None;
-        }
         cx.notify();
     }
 
@@ -7093,15 +5186,10 @@ impl EntityInputHandler for Workspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.agent_name_is_ime_target() {
-            self.agent_form.name.push_str(text);
-            self.agent_form_marked = None;
-        } else {
             if let Some(draft) = self.ssh_rename.as_mut() {
                 draft.name.push_str(text);
             }
             self.ssh_rename_marked = None;
-        }
         cx.notify();
     }
 
@@ -7114,11 +5202,7 @@ impl EntityInputHandler for Workspace {
         cx: &mut Context<Self>,
     ) {
         let marked = (!new_text.is_empty()).then(|| new_text.to_string());
-        if self.agent_name_is_ime_target() {
-            self.agent_form_marked = marked;
-        } else {
             self.ssh_rename_marked = marked;
-        }
         cx.notify();
     }
 
@@ -7129,14 +5213,7 @@ impl EntityInputHandler for Workspace {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        // Where the IME candidate window anchors, relative to the registered
-        // canvas (the open overlay's panel): near the name row for the agent
-        // editor, near the rename row for the SSH connector.
-        let (dx, dy) = if self.agent_form_open {
-            (96., 92.)
-        } else {
-            (72., 112.)
-        };
+        let (dx, dy) = (72., 112.);
         Some(Bounds {
             origin: gpui::point(
                 element_bounds.origin.x + px(dx),
@@ -7259,9 +5336,7 @@ impl Render for Workspace {
             || self.split_launcher_open
             || self.layout_manager_open
             || self.ssh_prompt_open
-            || self.remote_dir_picker.is_some()
-            || self.agent_dir_picker.is_some()
-            || self.agent_form_open;
+            || self.remote_dir_picker.is_some();
         if self.quick_look_open && !other_overlay_open {
             let quick_look_focus = self.quick_look.read(cx).focus_handle();
             if !quick_look_focus.is_focused(window) {
@@ -7280,27 +5355,12 @@ impl Render for Workspace {
             self.remote_dir_needs_focus = false;
             self.remote_dir_focus.focus(window);
         }
-        if self.agent_dir_picker.is_some()
-            && (self.agent_dir_needs_focus || !self.agent_dir_focus.is_focused(window))
-        {
-            self.agent_dir_needs_focus = false;
-            self.agent_dir_focus.focus(window);
-        }
-        if self.agent_form_open
-            && (self.agent_form_needs_focus || !self.agent_form_focus.is_focused(window))
-        {
-            self.agent_form_needs_focus = false;
-            self.agent_form_focus.focus(window);
-        }
         if self.pet_history_open
             && (self.pet_history_needs_focus || !self.pet_history_focus.is_focused(window))
         {
             self.pet_history_needs_focus = false;
             self.pet_history_focus.focus(window);
         }
-        // IME control: disable IME for ASCII overlay fields (the SSH target filter,
-        // the agent editor's command field), but keep it on for the SSH favorite
-        // rename + the agent editor's name field so Chinese names work.
         //
         // **Navigation-only overlays (remote dir picker / split launcher / layout
         // manager) MUST disable IME too**: they have no text input and drive purely
@@ -7310,9 +5370,7 @@ impl Render for Workspace {
         // panel's keyboard goes completely dead (踩过的坑:远端目录 picker 按键无反应).
         // Turning IME off makes the keys arrive as plain VKs so the handlers fire.
         let disable_ime = (self.ssh_prompt_open && self.ssh_rename.is_none())
-            || (self.agent_form_open && self.agent_form_field != AgentField::Name)
             || self.remote_dir_picker.is_some()
-            || self.agent_dir_picker.is_some()
             || self.split_launcher_open
             || self.layout_manager_open
             || self.pet_history_open
@@ -7340,7 +5398,7 @@ impl Render for Workspace {
 
         // Time the chrome build when TN_PERF is on. Panes are
         // embedded as entities, so this fires only on the workspace's own
-        // notifies (usage/tab/split/focus/palette), not per terminal frame.
+        // notifies (tab/split/focus/palette), not per terminal frame.
         let perf_t0 = self.perf.enabled().then(Instant::now);
 
         let active = self.active;
@@ -7361,9 +5419,7 @@ impl Render for Workspace {
             self.layout_manager_open,
             self.quick_look_open,
             self.ssh_prompt_open,
-            self.agent_form_open,
             self.remote_dir_picker.is_some(),
-            self.agent_dir_picker.is_some(),
         );
         if !overlay_focused && !self.tabs[active].welcome {
             let mut leaves = Vec::new();
@@ -7455,35 +5511,22 @@ impl Render for Workspace {
         }
         let ui = &self.config.theme.ui;
 
-        // Each tab labels itself with its focused pane's OSC title, falling back
-        // to "Term N", and carries that pane's agent for an identity dot.
-        // Precomputed so the click closures below own `cx` freely.
-        // Carry the resolved identity-dot color (Some = an agent pane) so the
-        // render closures below don't need `cx`/the registry — agent-agnostic.
-        let tab_info: Vec<(String, usize, Option<tn_config::Color>, &'static str)> = self
+        let tab_info: Vec<(String, usize, &'static str)> = self
             .tabs
             .iter()
             .enumerate()
             .map(|(_i, tab)| {
                 if tab.welcome {
-                    return ("欢迎".to_string(), 1, None, "▣"); // launchpad tab
+                    return ("欢迎".to_string(), 1, "▣"); // launchpad tab
                 }
                 let pane = self.panes.get(&tab.focused);
                 let label = pane
                     .map(|v| truncate_label(&v.read(cx).tab_label(), 24))
                     .unwrap_or_else(|| "shell".into());
-                let agent = pane.and_then(|v| v.read(cx).agent());
-                let dot = agent.as_ref().map(|id| self.agent_color(Some(id), cx));
-                // 身份字形随 agent id(✳/◆/⟡),shell = ❯(差异总结 1-3)。
-                let glyph = agent
-                    .as_ref()
-                    .map(|id| crate::welcome::agent_glyph_ch(id.as_str()))
-                    .unwrap_or("❯");
-                (label, tab.root.leaf_count(), dot, glyph)
+                (label, tab.root.leaf_count(), "❯")
             })
             .collect();
 
-        // SHEET 01 `.tabs`:会话即仪表 — 顶部 2px 身份色棒(磷光=shell,紫/蓝=agent)。
         let surface_1 = ui.surface_1; // L1:hover 抬升
         let surface_2 = ui.surface_2; // L2:激活 tab
         let mono_family = SharedString::from(self.config.font().family.clone());
@@ -7494,10 +5537,9 @@ impl Render for Workspace {
             .gap(px(2.))
             .px(px(6.))
             .children(tab_info.into_iter().enumerate().map(
-                |(i, (label, panes, agent_dot, tab_glyph))| {
+                |(i, (label, panes, tab_glyph))| {
                     let is_active = i == active;
-                    // 身份棒颜色:agent 身份色,shell = 磷光(SHEET 01 板 C)。
-                    let bar_c = agent_dot.unwrap_or(tn_config::Color::new(0x5B, 0xE7, 0xC4));
+                    let bar_c = self.config.theme.ui.accent;
                     let hover_bg = col(surface_1);
                     div()
                         .relative()
@@ -7533,18 +5575,13 @@ impl Render for Workspace {
                             d.text_color(rgb(T2))
                                 .hover(move |s| s.bg(hover_bg).text_color(rgb(T1)))
                         })
-                        // `.gl` 身份字形:agent = ✳/◆/⟡ 身份色;shell = ❯ t3
                         // (mono 600 11;字形表与磁贴/面板同源,差异总结 1-3)
                         .child(
                             div()
                                 .font_family(mono_family.clone())
                                 .text_size(px(crate::style::FS_MICRO))
                                 .font_weight(gpui::FontWeight(600.))
-                                .text_color(if agent_dot.is_some() {
-                                    col(bar_c)
-                                } else {
-                                    rgb(T3)
-                                })
+                                .text_color(rgb(T3))
                                 .child(tab_glyph),
                         )
                         .child(label)
@@ -7859,8 +5896,6 @@ impl Render for Workspace {
         let layout_manager = self.render_layout_manager(cx);
         let app_menu = self.render_app_menu(cx);
         let ssh_prompt = self.render_ssh_prompt(cx);
-        let agent_dir_picker = self.render_agent_dir_picker(cx);
-        let agent_form = self.render_agent_form(cx);
         let remote_dir_picker = self.render_remote_dir_picker(cx);
 
         let root = div()
@@ -7916,9 +5951,7 @@ impl Render for Workspace {
             .when_some(layout_manager, |d, l| d.child(l))
             .when_some(app_menu, |d, m| d.child(m))
             .when_some(ssh_prompt, |d, s| d.child(s))
-            .when_some(remote_dir_picker, |d, p| d.child(p))
-            .when_some(agent_dir_picker, |d, p| d.child(p))
-            .when_some(agent_form, |d, f| d.child(f));
+            .when_some(remote_dir_picker, |d, p| d.child(p));
 
         // No render-data cache here (tab labels/cwd live in the child panes and
         // change without signalling the workspace, so a cache would risk stale
@@ -7976,218 +6009,6 @@ mod tests {
             Some((None, "host:notaport".to_string(), None))
         );
         assert_eq!(parse_ssh_target_chips(""), None);
-    }
-
-    #[test]
-    fn discover_profiles_hides_removed_builtin_agent_tiles() {
-        let mut loaded = tn_config::Loaded::builtin();
-        loaded.config.profiles = vec![
-            tn_config::Profile {
-                name: "Claude".into(),
-                kind: tn_config::ProfileKind::Agent,
-                command: Some("claude".into()),
-                args: Vec::new(),
-                cwd: None,
-                distro: None,
-                host: None,
-                user: None,
-                agent: Some("claude".into()),
-                accent: None,
-                glyph: None,
-            },
-            tn_config::Profile {
-                name: "Codex".into(),
-                kind: tn_config::ProfileKind::Agent,
-                command: Some("codex".into()),
-                args: Vec::new(),
-                cwd: None,
-                distro: None,
-                host: None,
-                user: None,
-                agent: Some("codex".into()),
-                accent: None,
-                glyph: None,
-            },
-            tn_config::Profile {
-                name: "Agent".into(),
-                kind: tn_config::ProfileKind::Agent,
-                command: Some("agent".into()),
-                args: Vec::new(),
-                cwd: None,
-                distro: None,
-                host: None,
-                user: None,
-                agent: Some("agent".into()),
-                accent: None,
-                glyph: None,
-            },
-        ];
-        loaded.config.agents = vec![tn_config::AgentManifest {
-            id: "agent".into(),
-            label: Some("Agent".into()),
-            short: Some("Agent".into()),
-            aliases: vec!["agent".into()],
-            accent: None,
-            glyph: Some("spark".into()),
-            manages_own_cursor: false,
-            capabilities: Vec::new(),
-            runtime_support: Vec::new(),
-            allow_network: false,
-            sidecar: None,
-        }];
-
-        let profiles = discover_profiles(&loaded);
-        assert!(profiles.iter().any(|p| p.name == "Agent"));
-        assert!(!profiles.iter().any(|p| p.name == "Claude"));
-        assert!(!profiles.iter().any(|p| p.name == "Codex"));
-    }
-
-    #[test]
-    fn discover_profiles_migrates_old_builtin_agent_tiles_to_generic_agent() {
-        let mut loaded = tn_config::Loaded::builtin();
-        loaded.config.agents.clear();
-        loaded.config.profiles = vec![
-            tn_config::Profile {
-                name: "Claude".into(),
-                kind: tn_config::ProfileKind::Agent,
-                command: Some("claude".into()),
-                args: Vec::new(),
-                cwd: None,
-                distro: None,
-                host: None,
-                user: None,
-                agent: Some("claude".into()),
-                accent: None,
-                glyph: None,
-            },
-            tn_config::Profile {
-                name: "Codex".into(),
-                kind: tn_config::ProfileKind::Agent,
-                command: Some("codex".into()),
-                args: Vec::new(),
-                cwd: None,
-                distro: None,
-                host: None,
-                user: None,
-                agent: Some("codex".into()),
-                accent: None,
-                glyph: None,
-            },
-        ];
-
-        let profiles = discover_profiles(&loaded);
-        assert_eq!(
-            profiles
-                .iter()
-                .filter(|p| p.kind == tn_config::ProfileKind::Agent)
-                .count(),
-            1
-        );
-        let agent = profiles.iter().find(|p| p.name == "Agent").unwrap();
-        assert_eq!(agent.agent.as_deref(), Some("agent"));
-        assert_eq!(agent.command.as_deref(), Some("agent"));
-        assert!(!profiles.iter().any(|p| p.name == "Claude"));
-        assert!(!profiles.iter().any(|p| p.name == "Codex"));
-    }
-
-    #[test]
-    fn slugify_lowercases_and_collapses_nonalnum() {
-        assert_eq!(slugify("Gemini CLI"), "gemini-cli");
-        assert_eq!(slugify("  Qwen-Code  "), "qwen-code");
-        assert_eq!(slugify("npx @sourcegraph/amp"), "npx-sourcegraph-amp");
-        assert_eq!(slugify("通义千问"), ""); // no ascii alnum → empty (caller falls back)
-        assert_eq!(slugify("---"), "");
-    }
-
-    #[test]
-    fn first_nonempty_slug_falls_back_through_candidates() {
-        // CJK name slugs to empty → fall back to the command's first word (the
-        // caller passes `command.split_whitespace().next()`, so it's a bare token).
-        assert_eq!(first_nonempty_slug(&["通义千问", "qwen"]), "qwen");
-        // Both empty → the generic "agent".
-        assert_eq!(first_nonempty_slug(&["通义", "—"]), "agent");
-        assert_eq!(first_nonempty_slug(&["Gemini CLI", "gemini"]), "gemini-cli");
-    }
-
-    #[test]
-    fn unique_agent_id_suffixes_on_collision() {
-        let mut existing = std::collections::HashSet::new();
-        existing.insert("gemini".to_string());
-        existing.insert("gemini-2".to_string());
-        assert_eq!(unique_agent_id("gemini", &existing), "gemini-3");
-        assert_eq!(unique_agent_id("aider", &existing), "aider"); // free → unchanged
-    }
-
-    #[test]
-    fn short_name_takes_first_word_capped() {
-        assert_eq!(short_name("Gemini CLI"), "Gemini");
-        assert_eq!(short_name("Qwen"), "Qwen");
-        assert_eq!(short_name("aaaaaaaaaaaaaaaaaaaa").len(), 16); // capped
-    }
-
-    #[test]
-    fn dedup_agent_profiles_keeps_one_per_agent_latest_wins() {
-        let agent = |name: &str, id: &str, accent: u32| tn_config::Profile {
-            name: name.into(),
-            kind: tn_config::ProfileKind::Agent,
-            command: Some(id.into()),
-            args: Vec::new(),
-            cwd: None,
-            distro: None,
-            host: None,
-            user: None,
-            agent: Some(id.into()),
-            accent: Some(tn_config::Color::new(
-                (accent >> 16) as u8,
-                (accent >> 8) as u8,
-                accent as u8,
-            )),
-            glyph: None,
-        };
-        let shell = tn_config::Profile {
-            name: "pwsh".into(),
-            kind: tn_config::ProfileKind::Shell,
-            command: Some("powershell.exe".into()),
-            args: Vec::new(),
-            cwd: None,
-            distro: None,
-            host: None,
-            user: None,
-            agent: None,
-            accent: None,
-            glyph: None,
-        };
-        // A stale claude (old default) + a freshly added one + a codex dup too.
-        let out = dedup_agent_profiles(vec![
-            agent("claude", "claude", 0xF79AC0), // stale leftover
-            shell.clone(),
-            agent("codex", "codex", 0x000000),   // stale leftover
-            agent("claude", "claude", 0x7AA2F7), // user's new one → kept (latest)
-            agent("codex", "codex", 0x73DACA),   // user's new one → kept
-        ]);
-        // Exactly one claude + one codex + the shell.
-        assert_eq!(out.len(), 3);
-        let claude: Vec<_> = out
-            .iter()
-            .filter(|p| p.agent.as_deref() == Some("claude"))
-            .collect();
-        let codex: Vec<_> = out
-            .iter()
-            .filter(|p| p.agent.as_deref() == Some("codex"))
-            .collect();
-        assert_eq!(claude.len(), 1);
-        assert_eq!(codex.len(), 1);
-        // Latest (last) occurrence wins → the user's accents, not the stale ones.
-        assert_eq!(
-            claude[0].accent,
-            Some(tn_config::Color::new(0x7A, 0xA2, 0xF7))
-        );
-        assert_eq!(
-            codex[0].accent,
-            Some(tn_config::Color::new(0x73, 0xDA, 0xCA))
-        );
-        // Non-agent profiles are never deduped.
-        assert!(out.iter().any(|p| p.name == "pwsh"));
     }
 
     fn ssh_cfg() -> tn_pty::SshConfig {
@@ -8268,14 +6089,11 @@ mod tests {
     #[test]
     fn quick_look_open_counts_as_focus_freezing_overlay() {
         assert!(workspace_overlay_freezes_pane_focus(
-            false, false, false, true, false, false, false, false
-        ));
-        assert!(workspace_overlay_freezes_pane_focus(
-            false, false, false, false, false, false, false, true
+            false, false, false, true, false, false
         ));
 
         assert!(!workspace_overlay_freezes_pane_focus(
-            false, false, false, false, false, false, false, false
+            false, false, false, false, false, false
         ));
     }
 

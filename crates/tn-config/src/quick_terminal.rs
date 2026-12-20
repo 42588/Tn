@@ -1,6 +1,6 @@
 //! Quick Terminal (M5): the Quake/Guake-style drop-down floating terminal —
 //! summoned anywhere by a global hotkey, slides in from a screen edge, hosts an
-//! AI agent / shell, and slides away on blur.
+//! terminal session, and slides away on blur.
 //!
 //! This module is **headless**: it owns the `[quick_terminal]` config schema plus
 //! the pure geometry (edge placement + slide interpolation) and hotkey-string
